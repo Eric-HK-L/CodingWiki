@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
 from codingwiki.domain.front_matter import dump_front_matter, parse_front_matter
@@ -172,11 +172,13 @@ class PageMerger:
         for item in result.evidence:
             new_id = rebind.get(item.id)
             if new_id is not None and new_id in evidence:
-                items.append(evidence[new_id])
+                # 重绑定是多对一的（内容相同的旧片段映射到同一新编号）：新编号只保留一次
                 id_map[item.id] = new_id
+                if all(existing.id != new_id for existing in items):
+                    items.append(evidence[new_id])
         claims = [
             claim.model_copy(
-                update={"evidence": [id_map[x] for x in claim.evidence if x in id_map]}
+                update={"evidence": _unique(id_map[x] for x in claim.evidence if x in id_map)}
             )
             for claim in result.claims
         ]
@@ -508,18 +510,35 @@ def _human(section: Section, mapping: dict[str, str | None]) -> Section:
 def _refresh_sources(
     section: Section, rebind: RebindMap, old_snapshot: str, new_snapshot: str
 ) -> str:
-    """rewritten 页的「出处」段：编号按映射改写、快照号前移、失效条目加注。"""
+    """rewritten 页的「出处」段：编号按映射改写、快照号前移、失效条目加注。
+
+    多条旧证据映射到同一新编号时只保留第一条出处行（编号不能重复出现）。"""
     lines: list[str] = []
+    emitted: set[str] = set()
     for line in section.text.split("\n"):
         match = _SOURCE_LINE.match(line)
         if match is not None:
             new_id = rebind.get(match.group(1))
             if new_id is None:
                 line = f"{line.rstrip()}  · 已失效（当前快照中不存在）"
+            elif new_id in emitted:
+                continue
             else:
+                emitted.add(new_id)
                 line = line.replace(f"[{match.group(1)}]:", f"[{new_id}]:", 1)
         lines.append(line.replace(old_snapshot, new_snapshot))
     return "\n".join(lines)
+
+
+def _unique(values: Iterable[str]) -> list[str]:
+    """去重且保持顺序。"""
+    seen: set[str] = set()
+    out: list[str] = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            out.append(value)
+    return out
 
 
 # ---------------------------------------------------------------- 人工编辑辅助

@@ -303,6 +303,36 @@ def test_rewrite_refresh_keeps_hash_and_marks_stale() -> None:
     assert "已失效" in refreshed.body and "r@2" in refreshed.body
 
 
+def test_rewrite_refresh_dedupes_many_to_one_rebind() -> None:
+    """cuphy 实测回归：多条旧证据内容相同，全部映射到同一新编号时不能产生重复编号。"""
+    e = lambda i, q="同一段": Evidence(id=f"E{i}", file="src/a.py", quote=q, line_hint=i)  # noqa: E731
+    old = _page(
+        _body([("职责边界", "a [E35] b [E39] c [E42]"), ("出处", "[E35]: a\n[E39]: a\n[E42]: a")])
+    )
+    old = _protect(
+        old.model_copy(
+            update={
+                "result": PageResult(
+                    page_id=PAGE,
+                    snapshot="r@1",
+                    evidence=[e(35), e(39), e(42)],
+                )
+            }
+        ),
+        [],
+        mode="rewritten",
+    )
+    refreshed = PageMerger().rewrite_refresh(
+        old, rebind={"E35": "E7", "E39": "E7", "E42": "E7"}, evidence={"E7": e(7)}, snapshot="r@2"
+    )
+    assert refreshed.result is not None
+    assert [item.id for item in refreshed.result.evidence] == ["E7"]  # 不再是 evidence id 重复
+    assert _section_text(refreshed, "职责边界") == "## 职责边界\n\na [E7] b [E7] c [E7]"
+    assert _section_text(refreshed, "出处").count("[E7]:") == 1  # 出处段同一编号只留一行
+    assert refreshed.meta.protection is not None and old.meta.protection is not None
+    assert refreshed.meta.protection.human_sha256 == old.meta.protection.human_sha256
+
+
 def test_rewrite_and_supplement_reject_illegal_input() -> None:
     page = _page(_body([("职责边界", "a [E1]"), ("出处", "")]))
     with pytest.raises(InputError, match="只能包含一个二级章节"):
