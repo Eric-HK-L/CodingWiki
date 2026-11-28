@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from codingwiki.domain.front_matter import parse_front_matter
+from codingwiki.domain.sections import is_marker_line
 from codingwiki.domain.wiki import VersionIndex
 
 if TYPE_CHECKING:
@@ -504,6 +505,10 @@ def _render_blocks(text: str, *, page_id: str, from_dir: str, known: set[str]) -
         line = lines[index]
         stripped = line.strip()
         if not stripped:
+            index += 1
+            continue
+        if is_marker_line(stripped):
+            # S39：stale-section / unmerged 是给人看源码用的系统标记，站点不渲染
             index += 1
             continue
         if stripped.startswith("```"):

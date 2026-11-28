@@ -463,6 +463,16 @@ class TaskPackageBuilder:
                 break
         return evidence
 
+    def read_text(self, path: str) -> str | None:
+        """工作树内文件全文（S39 证据重绑定用）；越出工作树或不可读返回 None。"""
+        file_path = (self._workdir / path).resolve()
+        if not str(file_path).startswith(str(self._workdir)):
+            return None
+        try:
+            return file_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+
     def _read_lines(self, path: str, line: int, count: int) -> str:
         file_path = (self._workdir / path).resolve()
         if not str(file_path).startswith(str(self._workdir)):

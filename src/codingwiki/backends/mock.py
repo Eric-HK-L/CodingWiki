@@ -22,6 +22,7 @@ from codingwiki.domain.front_matter import dump_front_matter
 from codingwiki.domain.wiki import (
     Claim,
     PageMeta,
+    PageProtection,
     PageResult,
     PageStatus,
     PageType,
@@ -48,6 +49,7 @@ FAIL_SPEC_UNSOURCED_CLAIM = "spec_unsourced_claim"  # spec_draft：现状章出�
 FAIL_SPEC_TERM_DRIFT = "spec_term_drift"  # spec_draft：术语大小写漂移
 FAIL_SPEC_NO_ROLLBACK = "spec_no_rollback"  # spec_draft：风险章缺回滚
 FAIL_BAD_MERMAID = "bad_mermaid"  # S38：flow-detail 页嵌入非法 mermaid（图校验修复循环载体）
+FAIL_FAKE_PROTECTION = "fake_protection"  # S39：模型草稿伪造人工段（protection 声明）
 
 
 class MockBackend:
@@ -295,6 +297,17 @@ class MockBackend:
             last_verified_at=None,
             tags=[meta.page_type.value],
         )
+        if failure == FAIL_FAKE_PROTECTION:
+            # S39：模型在草稿里伪造人工段声明；管线一律不采信（draft_protection_declared）
+            page_meta = page_meta.model_copy(
+                update={
+                    "protection": PageProtection(
+                        mode="supplemented",
+                        human_sections=["运维备注"],
+                        human_sha256="0" * 64,
+                    )
+                }
+            )
         if failure == FAIL_MISSING_TITLE:
             # 缺 title：绕开模型校验，手工拼 front matter
             data = page_meta.model_dump(mode="json", exclude_none=True)
@@ -1346,6 +1359,7 @@ __all__ = [
     "FAIL_BAD_EVIDENCE_REF",
     "FAIL_BAD_JSON",
     "FAIL_BAD_MERMAID",
+    "FAIL_FAKE_PROTECTION",
     "FAIL_FUZZY_WORD",
     "FAIL_MISSING_TITLE",
     "FAIL_SPEC_BAD_TASK",
