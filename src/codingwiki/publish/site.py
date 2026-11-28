@@ -165,6 +165,13 @@ def build_site(
             known=known,
             evidence=evidence,
         )
+        # S38：系统附图（如 architecture 的 module_deps）注入页面顶部，随站点可见
+        for graph_mmd in sorted((version_dir / "graphs" / page_id).glob("*.mmd")):
+            mermaid_text = html.escape(graph_mmd.read_text(encoding="utf-8"))
+            content += (
+                f'<h2 id="graph-{_esc(graph_mmd.stem)}">图：{_esc(graph_mmd.stem)}</h2>'
+                f'<pre class="mermaid" data-page="{_esc(page_id)}">{mermaid_text}</pre>'
+            )
         page_titles = titles.get(page_id, page_id)
         page_type = page_id.split("/", 1)[0]
         page_html = _layout(
@@ -260,6 +267,11 @@ def _layout(*, title: str, repo: str, version: str, root: str, css: str, body: s
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{_esc(title)} · {_esc(repo)}</title>"
         f'<link rel="stylesheet" href="{_esc(css)}">'
+        # S38：mermaid 图渲染；离线加载失败时优雅降级为源码展示（pre 原样可见）
+        '<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js" defer></script>'
+        "<script defer>"
+        "window.addEventListener('load',function(){if(window.mermaid){"
+        "mermaid.initialize({startOnLoad:true,theme:'neutral'});}});</script>"
         "</head><body>"
         f'<header><strong><a href="{_esc(root)}">{_esc(repo)} Repo Wiki</a></strong>'
         f"<span>{_esc(version)}</span></header>"
@@ -502,6 +514,13 @@ def _render_blocks(text: str, *, page_id: str, from_dir: str, known: set[str]) -
                 code.append(lines[index])
                 index += 1
             index += 1
+            if language == "mermaid":
+                # S38：mermaid 图块——在线时由 mermaid.js 渲染，离线时原样显示源码
+                out.append(
+                    f'<pre class="mermaid" data-page="{_esc(page_id)}">'
+                    f"{html.escape(chr(10).join(code))}</pre>"
+                )
+                continue
             cls = f' class="language-{_esc(language)}"' if language else ""
             out.append(f"<pre><code{cls}>{html.escape(chr(10).join(code))}</code></pre>")
             continue

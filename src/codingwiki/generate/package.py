@@ -510,9 +510,7 @@ def _module_files(
     by_path = {file.path: file for file in facts.files}
     if not task.rollup:
         return [
-            by_path[path]
-            for path in files_for_module(module_map, task.scope)
-            if path in by_path
+            by_path[path] for path in files_for_module(module_map, task.scope) if path in by_path
         ]
     excluded = set(task.exclude)
     return [
@@ -741,11 +739,9 @@ def _select_concept(
     files_in_scope = set(concept_groups(facts).get(task.scope, []))
     files = [file for file in facts.files if file.path in files_in_scope]
     all_symbols = [symbol for file in files for symbol in file.symbols]
-    term_symbols = [
-        symbol
-        for symbol in all_symbols
-        if token in name_tokens(symbol.name)
-    ][:_MAX_TERMS]
+    term_symbols = [symbol for symbol in all_symbols if token in name_tokens(symbol.name)][
+        :_MAX_TERMS
+    ]
     degrees = call_degrees(facts)
     symbols = rank_symbols(all_symbols, degrees, _MAX_SYMBOLS)
     return TaskFacts(

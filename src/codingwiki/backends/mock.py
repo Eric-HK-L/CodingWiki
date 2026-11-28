@@ -28,6 +28,7 @@ from codingwiki.domain.wiki import (
     TaskFacts,
     TaskMeta,
 )
+from codingwiki.generate.graphs import sequence_graph_from_calls
 
 BACKEND_NAME = "mock"
 MODEL_NAME = "mock-v1"
@@ -46,6 +47,7 @@ FAIL_SPEC_DANGLING_LOCATION = "spec_dangling_location"  # spec_draft：追溯位
 FAIL_SPEC_UNSOURCED_CLAIM = "spec_unsourced_claim"  # spec_draft：现状章出现无出处位置
 FAIL_SPEC_TERM_DRIFT = "spec_term_drift"  # spec_draft：术语大小写漂移
 FAIL_SPEC_NO_ROLLBACK = "spec_no_rollback"  # spec_draft：风险章缺回滚
+FAIL_BAD_MERMAID = "bad_mermaid"  # S38：flow-detail 页嵌入非法 mermaid（图校验修复循环载体）
 
 
 class MockBackend:
@@ -274,6 +276,8 @@ class MockBackend:
         body = _BODY_RENDERERS[meta.page_type](meta, facts)
         if failure == FAIL_FUZZY_WORD:
             body += "\n\n这个模块大概还负责其他相关处理。\n"
+        if failure == FAIL_BAD_MERMAID and meta.page_type is PageType.FLOW_DETAIL:
+            body += "\n\n```mermaid\nflowchart TD\n    A -> B\n```\n"
         evidence_block = _evidence_block(meta)
         page_meta = PageMeta(
             id=meta.page_id,
@@ -401,8 +405,7 @@ def _render_module(meta: TaskMeta, facts: TaskFacts) -> str:
     for item in facts.files[:16]:
         item_ref = _cite(meta, file=item.path)
         lines.append(
-            f"| `{item.path}` | `{item.module or meta.module or '-'}` | "
-            f"本模块实现文件 {item_ref} |"
+            f"| `{item.path}` | `{item.module or meta.module or '-'}` | 本模块实现文件 {item_ref} |"
         )
     lines += [
         "",
@@ -471,8 +474,7 @@ def _render_interface(meta: TaskMeta, facts: TaskFacts) -> str:
     for item in facts.files[:16]:
         item_ref = _cite(meta, file=item.path)
         lines.append(
-            f"| `{item.path}` | `{item.module or meta.module or '-'}` | "
-            f"本模块实现文件 {item_ref} |"
+            f"| `{item.path}` | `{item.module or meta.module or '-'}` | 本模块实现文件 {item_ref} |"
         )
     lines += [
         "",
@@ -809,7 +811,11 @@ def _render_glossary(meta: TaskMeta, facts: TaskFacts) -> str:
 
 
 def _render_flow_detail(meta: TaskMeta, facts: TaskFacts) -> str:
-    """S37：关键流程结构化页（优化架构 §14.3）；步骤来自任务包调用事实。"""
+    """S37：关键流程结构化页（优化架构 §14.3）；步骤来自任务包调用事实。
+
+    S38：嵌入确定性 sequence 图（mermaid 围栏块），管线按 model 图校验
+    （节点/边均来自真实调用事实，graph_edge_grounded 可过）。
+    """
     ref = _first_ref(meta)
     entry_path = meta.subject.partition("::")[0]
     lines = [
@@ -861,9 +867,11 @@ def _render_flow_detail(meta: TaskMeta, facts: TaskFacts) -> str:
         if len(seen_pairs) > 12:
             break
         lines.append(
-            f"| `{call.path}` | `{call.callee}` | "
-            f"{_cite(meta, file=call.path, line=call.line)} |"
+            f"| `{call.path}` | `{call.callee}` | {_cite(meta, file=call.path, line=call.line)} |"
         )
+    if facts.calls:
+        graph = sequence_graph_from_calls(meta.page_id, meta.subject, facts.calls)
+        lines += ["", "```mermaid", graph.mermaid, "```"]
     lines += [
         "",
         "## 出处",
@@ -908,9 +916,7 @@ def _render_concept(meta: TaskMeta, facts: TaskFacts) -> str:
                 f"{symbol.kind.value}，参与 `{token}` 概念 {row_ref} |"
             )
     if not facts.terms and not facts.symbols:
-        lines.append(
-            f"| `{token}` | 见出处 | 任务包未提供匹配术语，以符号表为准 [{ref}] |"
-        )
+        lines.append(f"| `{token}` | 见出处 | 任务包未提供匹配术语，以符号表为准 [{ref}] |")
     modules_text = "、".join(f"`{m}`" for m in modules_using[:8]) or "见模块页"
     lines += [
         "",
@@ -1339,6 +1345,7 @@ __all__ = [
     "FAIL_BAD_CITATION",
     "FAIL_BAD_EVIDENCE_REF",
     "FAIL_BAD_JSON",
+    "FAIL_BAD_MERMAID",
     "FAIL_FUZZY_WORD",
     "FAIL_MISSING_TITLE",
     "FAIL_SPEC_BAD_TASK",

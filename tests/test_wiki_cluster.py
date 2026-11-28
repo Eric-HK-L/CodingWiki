@@ -190,11 +190,17 @@ def test_layers_chain_and_cycle() -> None:
 
 def test_layers_cycle_same_layer() -> None:
     ab = CallFact(
-        path="src/a/x.c", line=1, caller="src/a/x.c::fa@1", callee="fb",
+        path="src/a/x.c",
+        line=1,
+        caller="src/a/x.c::fa@1",
+        callee="fb",
         targets=["src/b/y.c::fb@1"],
     )
     ba = CallFact(
-        path="src/b/y.c", line=1, caller="src/b/y.c::fb@1", callee="fa",
+        path="src/b/y.c",
+        line=1,
+        caller="src/b/y.c::fb@1",
+        callee="fa",
         targets=["src/a/x.c::fa@1"],
     )
     facts = _facts(

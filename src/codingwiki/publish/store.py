@@ -18,16 +18,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from codingwiki.domain.graph import GraphDoc, GraphVerifyReport
 from codingwiki.domain.models import ChangeSet
 from codingwiki.domain.wiki import (
     PageDeps,
     PageStatus,
     TaskMeta,
+    VerifyIssue,
     VerifyReport,
     VersionIndex,
     VersionPageEntry,
 )
 from codingwiki.errors import InputError
+from codingwiki.verify.graphs import GRAPHS_VERSION
 
 if TYPE_CHECKING:
     from codingwiki.domain.facts import RepoFacts
@@ -60,6 +63,7 @@ class FilesystemPageStore:
         report: VerifyReport,
         meta: TaskMeta,
         deps: PageDeps,
+        graphs: list[tuple[GraphDoc, list[VerifyIssue]]] | None = None,
     ) -> None:
         if report.status != "passed":
             raise InputError(f"页面 {meta.page_id} 校验未通过，不能入草稿区")
@@ -73,6 +77,42 @@ class FilesystemPageStore:
         _write_json(stem.with_suffix(".verify.json"), report.model_dump_json(indent=2))
         _write_json(stem.with_suffix(".meta.json"), meta.model_dump_json(indent=2))
         _write_json(stem.with_suffix(".deps.json"), deps.model_dump_json(indent=2))
+        for doc, graph_issues in graphs or []:
+            self.stage_graph(meta.page_id, doc, graph_issues)
+
+    def stage_graph(
+        self,
+        page_id: str,
+        doc: GraphDoc,
+        graph_issues: list[VerifyIssue],
+    ) -> None:
+        """图产物入草稿区：drafts/graphs/<page_id>/<graph_id>.mmd + .verify.json（S38）。"""
+        if any(issue.severity == "error" for issue in graph_issues):
+            raise InputError(f"页面 {page_id} 的图 {doc.graph_id} 校验未通过，不能入草稿区")
+        graph_dir = self._drafts / "graphs" / page_id
+        graph_dir.mkdir(parents=True, exist_ok=True)
+        (graph_dir / f"{doc.graph_id}.mmd").write_text(doc.mermaid + "\n", encoding="utf-8")
+        report = GraphVerifyReport(
+            graph_id=doc.graph_id,
+            page_id=page_id,
+            status="failed" if any(i.severity == "error" for i in graph_issues) else "passed",
+            issues=graph_issues,
+            graphs_version=GRAPHS_VERSION,
+        )
+        _write_json(
+            (graph_dir / f"{doc.graph_id}.verify.json"),
+            report.model_dump_json(indent=2),
+        )
+
+    def list_graphs(self, page_id: str | None = None) -> list[str]:
+        """列出草稿区图产物："page_id/graph_id.mmd"；page_id 限定单页。"""
+        graphs = self._drafts / "graphs"
+        if not graphs.is_dir():
+            return []
+        base = graphs / page_id if page_id else graphs
+        if not base.is_dir():
+            return []
+        return sorted(str(p.relative_to(graphs)) for p in base.rglob("*.mmd"))
 
     def list_drafts(self) -> list[str]:
         pages = self._drafts / "pages"
@@ -185,6 +225,9 @@ class FilesystemPageStore:
             prompt_versions[page_id] = meta.prompt_version
 
         gate_errors = check_gate(payload)
+        graph_errors = self._check_graph_gate(page_ids)
+        if graph_errors:
+            gate_errors += graph_errors
         if gate_errors:
             raise InputError("发布门禁未通过：\n" + "\n".join(f"- {e}" for e in gate_errors))
 
@@ -211,6 +254,21 @@ class FilesystemPageStore:
             prompt_versions=prompt_versions,
         )
         _write_json(version_dir / "index.json", index.model_dump_json(indent=2))
+
+        # S38：图产物随版本落盘 versions/<ver>/graphs/<page_id>/（自包含，不依赖草稿区）
+        graphs_root = self._drafts / "graphs"
+        if graphs_root.is_dir():
+            for page_id in page_ids:
+                page_graphs = graphs_root / page_id
+                if not page_graphs.is_dir():
+                    continue
+                target = version_dir / "graphs" / page_id
+                target.mkdir(parents=True, exist_ok=True)
+                for item in page_graphs.iterdir():
+                    if item.is_file():
+                        (target / item.name).write_text(
+                            item.read_text(encoding="utf-8"), encoding="utf-8"
+                        )
 
         if workdir is not None:
             from codingwiki.publish.site import build_site
@@ -374,6 +432,34 @@ class FilesystemPageStore:
             return VerifyReport.model_validate_json(path.read_text(encoding="utf-8"))
         except ValueError:
             return None
+
+    def _check_graph_gate(self, page_ids: list[str]) -> list[str]:
+        """图产物完整（优化架构 v1.1 §6.1）：每个 .mmd 必须有 passed 的 .verify.json。"""
+        errors: list[str] = []
+        graphs_root = self._drafts / "graphs"
+        if not graphs_root.is_dir():
+            return errors
+        page_set = set(page_ids)
+        for mmd in sorted(graphs_root.rglob("*.mmd")):
+            rel = mmd.relative_to(graphs_root)
+            page_id = str(rel.parent)
+            if page_id not in page_set:
+                errors.append(f"图产物 {rel} 的所属页面 {page_id} 不在本次发布中")
+                continue
+            verify_path = mmd.with_suffix(".verify.json")
+            if not verify_path.is_file():
+                errors.append(f"图产物 {rel} 缺少 .verify.json")
+                continue
+            try:
+                report = GraphVerifyReport.model_validate_json(
+                    verify_path.read_text(encoding="utf-8")
+                )
+            except ValueError:
+                errors.append(f"图产物 {rel} 的 .verify.json 不可读")
+                continue
+            if not report.passed:
+                errors.append(f"图产物 {rel} 校验状态为 {report.status}")
+        return errors
 
 
 def check_gate(payload: list[tuple[str, str, str]]) -> list[str]:
