@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
-from codingwiki.backends.protocol import BackendStatus, ModelBackend
+from codingwiki.backends.protocol import BackendStatus, ModelBackend, TaskPacket
 from codingwiki.domain.facts import RepoFacts
+from codingwiki.domain.graph import GraphDoc, GraphKind
 from codingwiki.domain.module_map import ModuleMap
 from codingwiki.domain.wiki import (
     CoveragePlan,
@@ -17,14 +18,22 @@ from codingwiki.domain.wiki import (
     PageStatus,
     PageTask,
     PageType,
+    TaskFacts,
     TaskMeta,
     VerifyIssue,
     VerifyReport,
 )
 from codingwiki.generate.cluster import build_module_map
+from codingwiki.generate.graphs import (
+    assemble_model_graph,
+    extract_mermaid_blocks,
+    module_deps_graph,
+    sequence_graph_from_calls,
+)
 from codingwiki.generate.package import TaskPackageBuilder
 from codingwiki.generate.plan import scope_files
 from codingwiki.publish.store import FilesystemPageStore
+from codingwiki.verify.graphs import GraphVerifier
 from codingwiki.verify.verifier import PageVerifier
 
 
@@ -125,14 +134,26 @@ class GeneratePipeline:
             report = self._verifier.verify(page_text, result_text, meta)
             last_report = report
             if report.status == "passed":
+                # S38：页校验通过后做图校验；error 与页校验同语义，进修复循环
+                graph_issues, graphs = self._check_graphs(
+                    task, page_text, facts, module_map, packet
+                )
+                graph_errors = [i for i in graph_issues if i.severity == "error"]
+                if graph_errors:
+                    previous_errors = graph_errors
+                    last_report = report.model_copy(
+                        update={"issues": list(report.issues) + graph_issues}
+                    )
+                    continue
                 self._store.stage(
                     page_text,
                     result_text,
-                    report,
+                    last_report,
                     meta,
                     deps=self._build_deps(meta, facts, task, module_map),
+                    graphs=graphs,
                 )
-                return TaskOutcome(task, PageStatus.DRAFT, attempts=attempt, report=report)
+                return TaskOutcome(task, PageStatus.DRAFT, attempts=attempt, report=last_report)
             previous_errors = [i for i in report.issues if i.severity == "error"] or report.issues
 
         # 9.8.3：修复失败不覆盖旧页面，只记录失败状态
@@ -163,6 +184,68 @@ class GeneratePipeline:
         return [run(task) for task in plan.tasks]
 
     # ---------------------------------------------------------------- 内部
+
+    def _check_graphs(
+        self,
+        task: PageTask,
+        page_text: str,
+        facts: RepoFacts,
+        module_map: ModuleMap | None,
+        packet: TaskPacket,
+    ) -> tuple[list[VerifyIssue], list[tuple[GraphDoc, list[VerifyIssue]]]]:
+        """S38 图示体系：按页面类型装配图产物并校验（优化架构 v1.1 §16.4）。
+
+        返回 (全部图校验问题, [(GraphDoc, 该图的问题)])；error 问题触发修复循环，
+        warning 问题随页面入草稿区。"""
+        if task.page_type not in (PageType.ARCHITECTURE, PageType.FLOW_DETAIL):
+            return [], []
+        if module_map is None:
+            module_map = build_module_map(facts)
+        verifier = GraphVerifier(facts, module_map)
+        issues: list[VerifyIssue] = []
+        results: list[tuple[GraphDoc, list[VerifyIssue]]] = []
+
+        def add(doc: GraphDoc) -> None:
+            doc_issues = verifier.verify(doc)
+            results.append((doc, doc_issues))
+            issues.extend(doc_issues)
+
+        if task.page_type is PageType.ARCHITECTURE:
+            add(module_deps_graph(module_map, page_id=task.page_id))
+        kind: GraphKind = "architecture" if task.page_type is PageType.ARCHITECTURE else "sequence"
+        blocks = extract_mermaid_blocks(page_text)
+        for idx, block in enumerate(blocks, start=1):
+            try:
+                model_doc = assemble_model_graph(
+                    task.page_id, kind, block, graph_id=f"model-{kind}-{idx}"
+                )
+            except ValueError as exc:
+                issues.append(
+                    VerifyIssue(
+                        rule="graph_renderable",
+                        message=f"页面正文的 mermaid 块 {idx} 无法解析: {exc}",
+                        suggestion="只使用 flowchart TD、ID[标签]、-->、subgraph…end 语法",
+                    )
+                )
+                continue
+            add(model_doc)
+        if task.page_type is PageType.FLOW_DETAIL and not blocks:
+            # 确定性降级：无模型图时由任务包调用事实组 sequence 图（§16.4）
+            task_facts = self._load_task_facts(packet)
+            add(sequence_graph_from_calls(task.page_id, task.subject, task_facts.calls))
+        if task.page_type is PageType.FLOW_DETAIL:
+            issues.extend(verifier.verify_flow_steps(page_text, task.page_id))
+        return issues, results
+
+    @staticmethod
+    def _load_task_facts(packet: TaskPacket) -> TaskFacts:
+        path = packet.workspace / "context" / "facts.json"
+        if not path.is_file():
+            return TaskFacts()
+        try:
+            return TaskFacts.model_validate_json(path.read_text(encoding="utf-8"))
+        except ValueError:
+            return TaskFacts()
 
     def _build_deps(
         self,
@@ -217,9 +300,7 @@ def _related_pages(
             for pair in module_map.collaborations
             if pair.a == task.scope or pair.b == task.scope
         )
-        related += [
-            f"module/{peer}" for peer in peers if f"module/{peer}" in all_page_ids
-        ][:5]
+        related += [f"module/{peer}" for peer in peers if f"module/{peer}" in all_page_ids][:5]
     elif task.page_type is PageType.INTERFACE:
         files = [file for file in facts.files if _parent_dir(file.path) == task.scope]
         module_page = ""
