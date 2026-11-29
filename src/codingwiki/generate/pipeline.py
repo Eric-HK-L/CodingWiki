@@ -185,9 +185,9 @@ class GeneratePipeline:
         meta = old.meta.model_copy(update={"snapshot_id": facts.snapshot_id})
         report = self._verifier.verify(text, result_text, meta)
         if report.status != "passed":
-            if task.change_grade == GRADE_LOW:
-                return upgraded  # 分级放行但证据已失效：如实升级
-            return TaskOutcome(task, PageStatus.FAILED, attempts=0, report=report)
+            # 复验失败一律升级重生成：依赖未变（change_grade 为空）与 low 分级共用同一条
+            # 逃生路径，避免历史草稿因新规则或证据失效而整页 FAILED。
+            return upgraded
         deps = self._carried_deps(old, facts)
         self._store.stage(text, result_text, report, meta, deps=deps)
         return TaskOutcome(task, PageStatus.VERIFIED, attempts=0, reused=True)

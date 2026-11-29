@@ -341,6 +341,8 @@ def test_rewrite_and_supplement_reject_illegal_input() -> None:
         PageMerger().supplement(page, "出处", "x")
     with pytest.raises(InputError, match="系统标记"):
         PageMerger().rewrite(page, f"## 甲\n\nx\n\n{STALE_MARKER}\n## 乙\n\ny")
+    with pytest.raises(InputError, match="出处段必须是最后一节"):
+        PageMerger().rewrite(page, _body([("职责边界", "a [E1]"), ("出处", ""), ("附录", "x")]))
     rewritten = PageMerger().rewrite(page, page.body)
     with pytest.raises(InputError, match="rewritten"):
         PageMerger().supplement(rewritten, "备注", "x")
@@ -607,6 +609,40 @@ def test_human_section_survives_low_grade_reuse(home: Path, work: Path) -> None:
     assert _section_text(after, HUMAN_TITLE) == f"## {HUMAN_TITLE}\n\n{NOTE}"
 
 
+def test_reuse_verify_failure_upgrades_instead_of_failing(home: Path, work: Path) -> None:
+    """依赖未变的复用页刷新后复验失败时，与 low 分级一样升级重生成，而不是整页 FAILED。"""
+    v1 = _facts(work, "rev1")
+    store = FilesystemPageStore("sample")
+    plan1, pipeline1 = _pipeline(work, v1, store)
+    assert all(o.ok for o in pipeline1.run_plan(plan1, v1))
+
+    # 在旧页正文里埋一个不存在的证据引用，并把一份「通过」报告直接落盘（模拟历史草稿）
+    page, meta, text, result = _draft(store)
+    tampered = _rebody(text, page.body.replace("## 出处", "见 [E99]。\n\n## 出处", 1))
+    store.stage(
+        tampered,
+        result,
+        VerifyReport(page_id=PAGE, status="passed"),
+        meta,
+        deps=store.load_deps()[PAGE],
+    )
+
+    # 页面依赖不变、只有作用域外文件变化 → 复用（change_grade 为空）
+    other = work / "tests" / "test_sample.py"
+    other.write_text(other.read_text(encoding="utf-8") + "\n# 无关注释\n", encoding="utf-8")
+    v2 = _facts(work, "rev2")
+    backend = CountingBackend()
+    plan2, pipeline2 = _pipeline(work, v2, store, backend, _loader(v1, v2))
+    task = next(t for t in plan2.tasks if t.page_id == PAGE)
+    assert task.reuse and task.change_grade == ""
+    outcome = pipeline2.run_task(task, v2)
+    assert outcome.ok and not outcome.reused
+    assert PAGE in backend.calls
+    after, meta_after, _text, _result = _draft(store)
+    assert "E99" not in after.body
+    assert meta_after.snapshot_id == v2.snapshot_id
+
+
 def test_human_section_survives_medium_regeneration(home: Path, work: Path) -> None:
     v1 = _facts(work, "rev1")
     store = FilesystemPageStore("sample")
@@ -853,6 +889,18 @@ def test_cli_edit_and_sync_back_end_to_end(tmp_path: Path) -> None:
         str(note),
     )
     assert unknown_page.returncode == 2
+
+    # 2b) rewrite 把内容写在出处段之后 → 退出码 2，页面未变（避免导出/站点静默丢弃）
+    rewrite_bad = tmp_path / "rewrite_bad.md"
+    rewrite_bad.write_text(
+        _body([("职责边界", "x"), ("出处", ""), ("附录", "y")]), encoding="utf-8"
+    )
+    rewrite_rejected = wiki(
+        "edit", *common, "--page", PAGE, "--mode", "rewrite", "--file", str(rewrite_bad)
+    )
+    assert rewrite_rejected.returncode == 2
+    assert "出处段必须是最后一节" in rewrite_rejected.stderr
+    assert _draft(store)[2] == text
 
     # 3) 低分级变更：计划显示去向，生成时复用，发布版本里人工段逐字存在
     helper = origin / HELPER
