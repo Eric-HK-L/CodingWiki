@@ -350,6 +350,8 @@ class FilesystemPageStore:
                 site_profile or {},
                 dashboard=dashboard,
                 facts=facts,
+                structure=structure,
+                graph=graph,
             )
 
         if repo_wiki is not None and facts is not None:

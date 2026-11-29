@@ -25,6 +25,7 @@ from pathlib import Path
 from codingwiki.domain.facts import CallFact, FileFacts, RepoFacts, SymbolFact, SymbolKind
 from codingwiki.domain.front_matter import parse_front_matter
 from codingwiki.domain.wiki import VersionIndex
+from codingwiki.domain.wiki_plan import WikiPlanConfig, WikiSection
 from codingwiki.generate.modules import is_public_symbol, module_groups
 
 _INTERNAL_LINK = re.compile(
@@ -149,7 +150,10 @@ def build_repo_wiki(
     _write(tmp / "Modules.md", _modules_index(index, modules, edges, deps, names))
     _write(tmp / "Interfaces.md", _interfaces_index(index, names))
     _write(tmp / "Flows.md", _flows_index(index, names, facts))
-    _write(tmp / "_Sidebar.md", _sidebar(index, names, titles, modules, facts))
+    _write(
+        tmp / "_Sidebar.md",
+        _sidebar(index, names, titles, modules, facts, _load_structure(version_dir)),
+    )
     _write(tmp / "_Footer.md", _footer(index, target))
 
     if site.exists():
@@ -729,7 +733,10 @@ def _sidebar(
     titles: dict[str, str],
     modules: dict[str, list[FileFacts]],
     facts: RepoFacts,
+    structure: WikiPlanConfig | None = None,
 ) -> str:
+    if structure is not None and structure.sections:
+        return _sidebar_from_structure(structure, index, names, titles)
     module_pages = [entry.page_id for entry in index.pages if entry.page_id.startswith("module/")]
     module_pages.sort(
         key=lambda page_id: (
@@ -779,6 +786,67 @@ def _sidebar(
         lines += ["", "**参考**"]
         lines += [f"- [{text}]({_link_target(names, page_id)})" for page_id, text in references]
     return "\n".join(lines) + "\n"
+
+
+def _sidebar_from_structure(
+    structure: WikiPlanConfig,
+    index: VersionIndex,
+    names: dict[str, str],
+    titles: dict[str, str],
+) -> str:
+    """S40b：版本含 structure.json 时，_Sidebar 按结构树输出（2 空格嵌套列表）。"""
+    known = {entry.page_id for entry in index.pages if entry.page_id in names}
+
+    def has_pages(node: WikiSection) -> bool:
+        return any(page_id in known for page_id in node.pages) or any(
+            has_pages(child) for child in node.children
+        )
+
+    def label(page_id: str) -> str:
+        return _short_title(titles.get(page_id, page_id))
+
+    lines = ["**目录**", "- [首页](Home)"]
+
+    def walk(node: WikiSection, depth: int) -> None:
+        pad = "  " * depth
+        lines.append(f"{pad}- **{node.title}**")
+        for page_id in node.pages:
+            if page_id in known and page_id != "home":
+                lines.append(f"{pad}  - [{label(page_id)}]({names[page_id]})")
+        for child in node.children:
+            if has_pages(child):
+                walk(child, depth + 1)
+
+    assigned: set[str] = set()
+
+    def collect(node: WikiSection) -> None:
+        assigned.update(node.pages)
+        for child in node.children:
+            collect(child)
+
+    for root in structure.sections or []:
+        collect(root)
+        for page_id in root.pages:
+            if page_id in known and page_id != "home":
+                lines.append(f"- [{label(page_id)}]({names[page_id]})")
+        for child in root.children:
+            if has_pages(child):
+                walk(child, 1)
+    extra = sorted(page_id for page_id in known if page_id not in assigned and page_id != "home")
+    if extra:
+        lines += ["", "**未归类**"]
+        lines += [f"- [{label(page_id)}]({names[page_id]})" for page_id in extra]
+    return "\n".join(lines) + "\n"
+
+
+def _load_structure(version_dir: Path) -> WikiPlanConfig | None:
+    path = version_dir / "structure.json"
+    if not path.is_file():
+        return None
+    try:
+        return WikiPlanConfig.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 _INDEX_PAGE = {"module": "Modules", "flow": "Flows", "interface": "Interfaces"}

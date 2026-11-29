@@ -17,13 +17,16 @@ import json
 import posixpath
 import re
 import shutil
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from codingwiki.domain.front_matter import parse_front_matter
+from codingwiki.domain.graph import WikiGraph
 from codingwiki.domain.sections import is_marker_line
 from codingwiki.domain.wiki import VersionIndex
+from codingwiki.domain.wiki_plan import WikiPlanConfig, WikiSection
 
 if TYPE_CHECKING:
     from codingwiki.domain.dashboard import DashboardData
@@ -64,7 +67,28 @@ header { position: sticky; top: 0; z-index: 2; display: flex; gap: 16px;
   border-bottom: 1px solid #d8dee4; backdrop-filter: blur(8px); }
 header strong { font-size: 16px; }
 header span { color: #59636e; font-size: 12px; }
-main { max-width: 980px; margin: 28px auto 64px; padding: 0 24px; }
+main { flex: 1 1 auto; min-width: 0; max-width: 980px; margin: 28px auto 64px; padding: 0; }
+.shell { display: flex; align-items: flex-start; gap: 28px; max-width: 1320px;
+  margin: 0 auto; padding: 0 24px; }
+.sidebar { position: sticky; top: 56px; flex: 0 0 240px; width: 240px;
+  max-height: calc(100vh - 80px); overflow: auto; padding: 18px 12px 32px 0;
+  border-right: 1px solid #e6eaef; font-size: 13px; }
+.sidebar h2 { font-size: 13px; margin: 0 0 8px; color: #59636e; border: 0; padding: 0; }
+.sidebar ul { list-style: none; margin: 0; padding-left: 10px; }
+.sidebar > nav > ul { padding-left: 0; }
+.sidebar li { margin: 2px 0; }
+.sidebar details > summary { cursor: pointer; font-weight: 600; color: #32383f; padding: 2px 0; }
+.sidebar a[aria-current="page"] { font-weight: 600; color: #0b62c4; }
+.crumbs { font-size: 12px; color: #59636e; margin: 0 0 8px; }
+.crumbs a { color: #59636e; }
+.nav-tree ul { margin: 4px 0 4px 16px; padding-left: 8px; }
+.linked-from ul { padding-left: 18px; }
+@media (max-width: 900px) {
+  .shell { display: block; padding: 0 16px; }
+  .sidebar { position: static; width: auto; max-height: none; border-right: 0;
+    border-bottom: 1px solid #e6eaef; margin-bottom: 8px; padding-right: 0; }
+  main { margin-top: 12px; }
+}
 h1 { font-size: 28px; line-height: 1.25; margin: 8px 0 18px; }
 h2 { font-size: 19px; margin: 32px 0 10px; padding-top: 10px; border-top: 1px solid #e6eaef; }
 h3 { font-size: 16px; margin: 20px 0 8px; }
@@ -103,8 +127,13 @@ blockquote { margin: 12px 0; padding: 8px 14px; border-left: 3px solid #0b62c4;
   .card { background: #161b22; border-color: #30363d; }
   blockquote { background: #161b22; color: #c9d1d9; }
   .ev { background: #1f3a5f; }
+  .sidebar { border-color: #30363d; }
+  .sidebar details > summary { color: #c9d1d9; }
+  .crumbs, .crumbs a { color: #8b949e; }
 }
 """
+
+_SEARCH_MARKER = "<!--CW_SEARCH-->"
 
 _SEARCH_JS = """
 (function () {
@@ -138,6 +167,8 @@ def build_site(
     profile: Mapping[str, object],
     dashboard: DashboardData | None = None,
     facts: RepoFacts | None = None,
+    structure: WikiPlanConfig | None = None,
+    graph: WikiGraph | None = None,
 ) -> Path:
     """生成 site/；先写临时目录再原子替换，失败不会破坏旧站点。"""
     tmp = version_dir / "site.tmp"
@@ -153,16 +184,21 @@ def build_site(
     titles = {entry.page_id: entry.title for entry in index.pages}
     known = set(page_text)
     evidence = _evidence_lines(result_text)
+    structure = structure or _load_version_structure(version_dir)
+    graph = graph or _load_version_graph(version_dir)
+    paths = _page_paths(structure) if structure is not None else {}
 
     (tmp / "style.css").write_text(_CSS, encoding="utf-8")
     _write_source_pages(tmp, workdir, evidence)
 
     for page_id, text in page_text.items():
+        from_dir = posixpath.dirname(f"pages/{page_id}.html")
         body = _page_body(text)
-        content = _render_body(
+        content = _breadcrumb_html(paths, page_id, from_dir=from_dir)
+        content += _render_body(
             body,
             page_id=page_id,
-            from_dir=posixpath.dirname(f"pages/{page_id}.html"),
+            from_dir=from_dir,
             known=known,
             evidence=evidence,
         )
@@ -173,20 +209,19 @@ def build_site(
                 f'<h2 id="graph-{_esc(graph_mmd.stem)}">图：{_esc(graph_mmd.stem)}</h2>'
                 f'<pre class="mermaid" data-page="{_esc(page_id)}">{mermaid_text}</pre>'
             )
-        page_titles = titles.get(page_id, page_id)
-        page_type = page_id.split("/", 1)[0]
+        content += _linked_from_html(graph, page_id, titles, from_dir, known)
         page_html = _layout(
-            title=page_titles,
+            title=titles.get(page_id, page_id),
             repo=index.repo_id,
             version=index.version_id,
-            root=posixpath.relpath("index.html", posixpath.dirname(f"pages/{page_id}.html")),
-            css=posixpath.relpath("style.css", posixpath.dirname(f"pages/{page_id}.html")),
+            root=posixpath.relpath("index.html", from_dir),
+            css=posixpath.relpath("style.css", from_dir),
+            sidebar=_sidebar_html(structure, titles, known, from_dir, page_id),
             body=content,
         )
         target = tmp / "pages" / f"{page_id}.html"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(page_html, encoding="utf-8")
-        _ = page_type
 
     home_body = _page_body(page_text.get("home", ""))
     # 模型写的「导航」段常带任务上下文残留（S36），导航统一由 _nav_html 生成
@@ -207,9 +242,10 @@ def build_site(
         version=index.version_id,
         root="index.html",
         css="style.css",
+        sidebar=_sidebar_html(structure, titles, known, "", "home"),
         body=_profile_html(index, profile)
         + _dashboard_link(dashboard is not None)
-        + _search_html()
+        + _SEARCH_MARKER
         + home_content,
     )
     (tmp / "index.html").write_text(home_html, encoding="utf-8")
@@ -221,7 +257,8 @@ def build_site(
             version=index.version_id,
             root="index.html",
             css="style.css",
-            body=_dashboard_html(dashboard),
+            sidebar=_sidebar_html(structure, titles, known, "", "dashboard"),
+            body=_dashboard_html(dashboard, structure=structure, titles=titles, known=known),
         )
         (tmp / "dashboard.html").write_text(dashboard_html, encoding="utf-8")
 
@@ -243,6 +280,14 @@ def build_site(
         f"window.CW_SEARCH = {search_data};\n{_SEARCH_JS}", encoding="utf-8"
     )
 
+    # S40b：Pagefind 可用时接管搜索，缺失或失败时保留 search.js 前端过滤
+    search_html = _pagefind_search_html() if _run_pagefind(tmp) else _search_html()
+    home_path = tmp / "index.html"
+    home_path.write_text(
+        home_path.read_text(encoding="utf-8").replace(_SEARCH_MARKER, search_html),
+        encoding="utf-8",
+    )
+
     if site.exists():
         shutil.rmtree(site)
     tmp.rename(site)
@@ -262,7 +307,16 @@ def _page_body(text: str) -> str:
         return text
 
 
-def _layout(*, title: str, repo: str, version: str, root: str, css: str, body: str) -> str:
+def _layout(
+    *,
+    title: str,
+    repo: str,
+    version: str,
+    root: str,
+    css: str,
+    body: str,
+    sidebar: str = "",
+) -> str:
     return (
         '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -276,7 +330,7 @@ def _layout(*, title: str, repo: str, version: str, root: str, css: str, body: s
         "</head><body>"
         f'<header><strong><a href="{_esc(root)}">{_esc(repo)} Repo Wiki</a></strong>'
         f"<span>{_esc(version)}</span></header>"
-        f"<main>{body}</main></body></html>\n"
+        f'<div class="shell">{sidebar}<main>{body}</main></div></body></html>\n'
     )
 
 
@@ -366,16 +420,30 @@ def _dashboard_link(available: bool) -> str:
     )
 
 
-def _dashboard_html(data: DashboardData) -> str:
-    """看板页（架构 §19.1）：版本信息 + 覆盖矩阵 + 评测 + 最近任务。"""
+def _dashboard_html(
+    data: DashboardData,
+    *,
+    structure: WikiPlanConfig | None = None,
+    titles: Mapping[str, str] | None = None,
+    known: set[str] | None = None,
+) -> str:
+    """看板页（架构 §19.1、§19.4）：版本信息 + 结构下钻 + 覆盖矩阵 + 评测 + 最近任务。"""
+    titles = titles or {}
+    known = known or set()
 
     def _cell(covered: int, total: int) -> str:
         pct = f"（{covered / total:.0%}）" if total else ""
         return f"{covered}/{total}{pct}"
 
+    def _module_cell(module: str) -> str:
+        page_id = f"module/{module}"
+        if module != "total" and page_id in known:
+            return f'<a href="pages/{_esc(page_id)}.html">{_esc(module)}</a>'
+        return _esc(module)
+
     coverage_rows = "".join(
         "<tr>"
-        f"<td>{_esc(row.module)}</td>"
+        f"<td>{_module_cell(row.module)}</td>"
         f"<td>{_cell(row.files_total, row.files_total)}</td>"
         f"<td>{_cell(row.files_covered, row.files_total)}</td>"
         f"<td>{_cell(row.public_covered, row.public_total)}</td>"
@@ -432,9 +500,44 @@ def _dashboard_html(data: DashboardData) -> str:
         f"<tr><td>页面</td><td>{pages_line}</td></tr>"
         f"<tr><td>证据总数</td><td>{data.evidence_total}</td></tr>"
         "</tbody></table></section>"
+        f"{_structure_nav_html(structure, titles, known)}"
         f"<section><h2>覆盖率矩阵（缺口 = 每格未覆盖数）</h2>{coverage_table}</section>"
         f"<section><h2>检索评测</h2>{eval_body}</section>"
         f"<section><h2>最近任务（codingwiki run）</h2>{job_body}</section>"
+    )
+
+
+def _structure_nav_html(
+    structure: WikiPlanConfig | None, titles: Mapping[str, str], known: set[str]
+) -> str:
+    """看板「结构导航」：按 section 树下钻到页面（§19.4）。"""
+    if structure is None or not structure.sections:
+        return ""
+
+    def drill(node: WikiSection) -> str:
+        items: list[str] = []
+        for page_id in node.pages:
+            if page_id in known:
+                items.append(
+                    f'<li><a href="pages/{_esc(page_id)}.html">'
+                    f"{_esc(titles.get(page_id, page_id))}</a></li>"
+                )
+        for child in node.children:
+            inner = drill(child)
+            if inner:
+                items.append(f"<li><b>{_esc(child.title)}</b><ul>{inner}</ul></li>")
+        return "".join(items)
+
+    items: list[str] = []
+    for root in structure.sections:
+        part = drill(root)
+        if part:
+            items.append(part)
+    if not items:
+        return ""
+    return (
+        "<section><h2>结构导航</h2><p>按结构树下钻到页面。</p>"
+        f'<div class="nav-tree"><ul>{"".join(items)}</ul></div></section>'
     )
 
 
@@ -466,6 +569,153 @@ def _nav_html(index: VersionIndex, titles: dict[str, str]) -> str:
         )
         sections.append(f"<section><h3>{_esc(group)}</h3><ul>{links}</ul></section>")
     return f'<h2>目录</h2><div class="nav">{"".join(sections)}</div>'
+
+
+# ---------------------------------------------------------------- 树形导航（S40b）
+
+
+def _page_paths(structure: WikiPlanConfig) -> dict[str, list[str]]:
+    """page_id → 根到所属节点的 section 标题链（含根标题）。"""
+    paths: dict[str, list[str]] = {}
+
+    def walk(node: WikiSection, trail: list[str]) -> None:
+        here = [*trail, node.title]
+        for page_id in node.pages:
+            paths[page_id] = here
+        for child in node.children:
+            walk(child, here)
+
+    for root in structure.sections or []:
+        walk(root, [])
+    return paths
+
+
+def _sidebar_html(
+    structure: WikiPlanConfig | None,
+    titles: Mapping[str, str],
+    known: set[str],
+    from_dir: str,
+    current: str,
+) -> str:
+    """侧栏按结构树渲染：根 → 导航域 → 子 section → 页面（§19.2）。"""
+    if structure is None or not structure.sections:
+        return ""
+
+    def link(page_id: str) -> str:
+        href = posixpath.relpath(f"pages/{page_id}.html", from_dir or ".")
+        attr = ' aria-current="page"' if page_id == current else ""
+        return f'<li><a href="{_esc(href)}"{attr}>{_esc(titles.get(page_id, page_id))}</a></li>'
+
+    def node_item(node: WikiSection) -> str:
+        inner: list[str] = [link(page_id) for page_id in node.pages if page_id in known]
+        inner += [child for child in (node_item(child) for child in node.children) if child]
+        if not inner:
+            return ""
+        return (
+            f"<li><details open><summary>{_esc(node.title)}</summary>"
+            f"<ul>{''.join(inner)}</ul></details></li>"
+        )
+
+    items: list[str] = []
+    for root in structure.sections:
+        items += [link(page_id) for page_id in root.pages if page_id in known]
+        items += [child for child in (node_item(child) for child in root.children) if child]
+
+    assigned = set(_page_paths(structure))
+    extra = sorted(known - assigned)
+    if extra:
+        items.append(
+            "<li><details open><summary>未归类</summary><ul>"
+            + "".join(link(page_id) for page_id in extra)
+            + "</ul></details></li>"
+        )
+    if not items:
+        return ""
+    return f'<aside class="sidebar"><nav><h2>目录</h2><ul>{"".join(items)}</ul></nav></aside>'
+
+
+def _breadcrumb_html(paths: dict[str, list[str]], page_id: str, *, from_dir: str) -> str:
+    """页面面包屑：首页 / 祖先 section 标题 / 当前节点（§19.2）。"""
+    path = paths.get(page_id)
+    if not path:
+        return ""
+    home = posixpath.relpath("index.html", from_dir or ".")
+    parts = [f'<a href="{_esc(home)}">首页</a>']
+    parts += [f"<span>{_esc(title)}</span>" for title in path[1:]]
+    return f'<nav class="crumbs">{" / ".join(parts)}</nav>'
+
+
+def _linked_from_html(
+    graph: WikiGraph | None,
+    page_id: str,
+    titles: Mapping[str, str],
+    from_dir: str,
+    known: set[str],
+) -> str:
+    """「引用本页」区块：graph.links_in 中指向本页的版本内页面（§19.2）。"""
+    if graph is None or page_id == "home":
+        return ""
+    node = graph.pages.get(page_id)
+    if node is None:
+        return ""
+    sources = sorted({src for src in node.links_in if src in known and src != page_id})
+    if not sources:
+        return ""
+    items = "".join(
+        f'<li><a href="{_esc(posixpath.relpath(f"pages/{src}.html", from_dir or "."))}">'
+        f"{_esc(titles.get(src, src))}</a> <code>{_esc(src)}</code></li>"
+        for src in sources
+    )
+    return f'<section class="linked-from"><h2>引用本页</h2><ul>{items}</ul></section>'
+
+
+def _load_version_structure(version_dir: Path) -> WikiPlanConfig | None:
+    path = version_dir / "structure.json"
+    if not path.is_file():
+        return None
+    try:
+        return WikiPlanConfig.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _load_version_graph(version_dir: Path) -> WikiGraph | None:
+    path = version_dir / "graph.json"
+    if not path.is_file():
+        return None
+    try:
+        return WikiGraph.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _run_pagefind(site: Path) -> bool:
+    """Pagefind 可用时在临时站点目录内建索引；缺失或失败返回 False（回落 search.js）。"""
+    binary = shutil.which("pagefind")
+    if not binary:
+        return False
+    try:
+        result = subprocess.run(
+            [binary, "--site", str(site)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and (site / "pagefind" / "pagefind-ui.js").is_file()
+
+
+def _pagefind_search_html() -> str:
+    return (
+        '<section><h2>搜索</h2><div id="search"></div></section>'
+        '<link rel="stylesheet" href="pagefind/pagefind-ui.css">'
+        '<script src="pagefind/pagefind-ui.js"></script>'
+        "<script>window.addEventListener('load',function(){"
+        "if(window.PagefindUI){new PagefindUI({element:'#search',showSubResults:true});}"
+        "});</script>"
+    )
 
 
 # ---------------------------------------------------------------- Markdown
