@@ -122,6 +122,12 @@ def test_wiki_full_flow_end_to_end(tmp_path: Path) -> None:
     assert "pages/module/src.html" in text
     assert "search.js" in text
 
+    # S40b：站点侧栏按结构树渲染，内容页带面包屑
+    module_html = (index_html.parent / "pages" / "module" / "src.html").read_text(encoding="utf-8")
+    assert '<aside class="sidebar">' in module_html
+    assert "<summary>开始</summary>" in module_html
+    assert '<nav class="crumbs">' in module_html
+
     # 嵌套目录下的源码页必须能从自身位置解析回 style.css 与首页
     source_page = index_html.parent / "source" / "src" / "main.cu.html"
     assert source_page.is_file()
