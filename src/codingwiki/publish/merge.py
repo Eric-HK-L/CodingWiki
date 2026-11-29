@@ -257,6 +257,12 @@ class PageMerger:
             raise InputError("rewrite 文件为空")
         _reject_markers(body, "整页正文")
         sections = split_sections(body)
+        sources = next(
+            (index for index, s in enumerate(sections) if s.title_norm == _SOURCES_NORM), None
+        )
+        if sources is not None and sources != len(sections) - 1:
+            # 导出与站点把「出处」到文末当系统块；写在其后的内容会被静默丢弃
+            raise InputError("rewrite 只接受人工内容写在「## 出处」之前：出处段必须是最后一节")
         digest = human_hash(s.text for s in sections if s.title_norm != _SOURCES_NORM)
         protection = PageProtection(mode="rewritten", human_sections=[], human_sha256=digest)
         return Page(
