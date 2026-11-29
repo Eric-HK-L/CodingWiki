@@ -29,6 +29,7 @@ from codingwiki.domain.wiki import (
     TaskFacts,
     TaskMeta,
 )
+from codingwiki.domain.wiki_plan import WikiPlanConfig
 from codingwiki.generate.graphs import sequence_graph_from_calls
 
 BACKEND_NAME = "mock"
@@ -60,6 +61,8 @@ class MockBackend:
 
     def run(self, packet: TaskPacket) -> BackendResult:
         started = time.monotonic()
+        if (packet.workspace / "context" / "skeleton.json").is_file():
+            return self._run_structure(packet, started)
         if _is_spec_extract(packet.workspace):
             return self._run_spec_extract(packet, started)
         if _is_spec_draft(packet.workspace):
@@ -120,6 +123,35 @@ class MockBackend:
         )
 
     # ---------------------------------------------------------------- 需求抽取
+
+    def _run_structure(self, packet: TaskPacket, started: float) -> BackendResult:
+        """S40a：结构草稿 = 骨架副本 + notes（确定性，供三向合并与测试）。"""
+        path = packet.workspace / "context" / "skeleton.json"
+        try:
+            config = WikiPlanConfig.model_validate_json(path.read_text(encoding="utf-8"))
+            data = config.model_dump(mode="json")
+            notes = list(data.get("notes") or [])
+            if "mock 结构草稿" not in notes:
+                notes.append("mock 结构草稿")
+            data["notes"] = notes
+            packet.output_dir.mkdir(parents=True, exist_ok=True)
+            (packet.output_dir / "structure.yaml").write_text(
+                yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+            )
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            return BackendResult(
+                status=BackendStatus.FAILED,
+                duration_ms=_elapsed_ms(started),
+                model=MODEL_NAME,
+                error=f"结构草稿失败: {exc}",
+            )
+        return BackendResult(
+            status=BackendStatus.SUCCEEDED,
+            exit_code=0,
+            output_files=["output/structure.yaml"],
+            duration_ms=_elapsed_ms(started),
+            model=MODEL_NAME,
+        )
 
     def _run_spec_extract(self, packet: TaskPacket, started: float) -> BackendResult:
         """确定性需求抽取：只复制文档里已有的句子/条目，不补写内容。"""

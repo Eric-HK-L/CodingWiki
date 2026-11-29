@@ -12,13 +12,15 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from codingwiki.domain.graph import GraphDoc, GraphVerifyReport
+import yaml
+
+from codingwiki.config.loader import StrictLoader
+from codingwiki.domain.graph import GraphDoc, GraphVerifyReport, WikiGraph
 from codingwiki.domain.models import ChangeSet
 from codingwiki.domain.wiki import (
     PageDeps,
@@ -29,16 +31,18 @@ from codingwiki.domain.wiki import (
     VersionIndex,
     VersionPageEntry,
 )
+from codingwiki.domain.wiki_plan import StructureVerifyReport, WikiPlanConfig, WikiSection
 from codingwiki.errors import InputError
+from codingwiki.publish.graph import INTERNAL_LINK, WikiGraphBuilder
+from codingwiki.publish.merge import load_page
 from codingwiki.verify.graphs import GRAPHS_VERSION
+from codingwiki.verify.structure import structure_sha256
 
 if TYPE_CHECKING:
     from codingwiki.domain.facts import RepoFacts
+    from codingwiki.domain.module_map import ModuleMap
     from codingwiki.publish.repo_wiki import RepoWikiTarget
 
-_INTERNAL_LINK = re.compile(
-    r"\[[^\]]*\]\(((?:module|interface|flow|flow-detail|concept|config|build|test|overview|home|architecture|glossary|howto|adr|file)/[^)\s]+)\)"
-)
 _PAGE_TYPE_CAPS = {"module": 60, "interface": 100, "flow": 120, "flow-detail": 15, "concept": 20}
 _MAX_PAGES = 300
 
@@ -163,6 +167,41 @@ class FilesystemPageStore:
             deps[item.page_id] = item
         return deps
 
+    # ---------------------------------------------------------------- 结构（S40a）
+
+    def stage_structure(self, config: WikiPlanConfig, report: StructureVerifyReport) -> None:
+        """结构树入草稿区：drafts/structure.yaml + .verify.json（§18.5）。"""
+        if report.status != "passed":
+            raise InputError("结构树校验未通过，不能入草稿区")
+        if report.structure_sha256 != structure_sha256(config):
+            raise InputError("结构树在通过校验后被修改，不能入草稿区")
+        drafts = self._drafts
+        drafts.mkdir(parents=True, exist_ok=True)
+        text = yaml.safe_dump(config.model_dump(mode="json"), allow_unicode=True, sort_keys=False)
+        (drafts / "structure.yaml").write_text(text, encoding="utf-8")
+        _write_json(drafts / "structure.verify.json", report.model_dump_json(indent=2))
+
+    def load_structure_draft(self) -> WikiPlanConfig | None:
+        path = self._drafts / "structure.yaml"
+        if not path.is_file():
+            return None
+        try:
+            data = yaml.load(path.read_text(encoding="utf-8"), Loader=StrictLoader)
+            if not isinstance(data, dict):
+                raise ValueError("顶层必须是键值对")
+            return WikiPlanConfig.model_validate(data)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            raise InputError(f"结构草稿不可读: {path}: {exc}") from exc
+
+    def load_structure_report(self) -> StructureVerifyReport | None:
+        path = self._drafts / "structure.verify.json"
+        if not path.is_file():
+            return None
+        try:
+            return StructureVerifyReport.model_validate_json(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
     # ---------------------------------------------------------------- 发布
 
     def version_dir(self, version_id: str) -> Path:
@@ -176,6 +215,7 @@ class FilesystemPageStore:
         site_profile: Mapping[str, object] | None = None,
         facts: RepoFacts | None = None,
         repo_wiki: RepoWikiTarget | None = None,
+        module_map: ModuleMap | None = None,
     ) -> VersionIndex:
         """发布草稿区。传 workdir 时同时生成离线站点，站点成功后才切 current。
 
@@ -228,6 +268,24 @@ class FilesystemPageStore:
         graph_errors = self._check_graph_gate(page_ids)
         if graph_errors:
             gate_errors += graph_errors
+        structure, structure_errors = self._structure_for_publish(set(page_ids))
+        gate_errors += structure_errors
+        graph = None
+        if module_map is not None:
+            pages = []
+            for page_id, page_text, result_text in payload:
+                try:
+                    pages.append(load_page(page_text, result_text))
+                except (InputError, ValueError) as exc:
+                    gate_errors.append(f"页面 {page_id} 无法解析，不能构建图谱: {exc}")
+            if pages:
+                related = (
+                    {item.page: item.related_pages for item in structure.pages}
+                    if structure is not None
+                    else None
+                )
+                graph = WikiGraphBuilder().build(pages, module_map, related)
+                gate_errors += check_graph_gate(graph, set(page_ids))
         if gate_errors:
             raise InputError("发布门禁未通过：\n" + "\n".join(f"- {e}" for e in gate_errors))
 
@@ -254,6 +312,12 @@ class FilesystemPageStore:
             prompt_versions=prompt_versions,
         )
         _write_json(version_dir / "index.json", index.model_dump_json(indent=2))
+
+        # S40a：结构树与页面引用图谱随版本落盘（自包含，供站点与后续查询消费）
+        if structure is not None:
+            _write_json(version_dir / "structure.json", structure.model_dump_json(indent=2))
+        if graph is not None:
+            _write_json(version_dir / "graph.json", graph.model_dump_json(indent=2))
 
         # S38：图产物随版本落盘 versions/<ver>/graphs/<page_id>/（自包含，不依赖草稿区）
         graphs_root = self._drafts / "graphs"
@@ -433,6 +497,20 @@ class FilesystemPageStore:
         except ValueError:
             return None
 
+    def _structure_for_publish(self, page_ids: set[str]) -> tuple[WikiPlanConfig | None, list[str]]:
+        """结构草稿的发布门禁：报告 passed + 哈希一致 + 与发布页面集相互覆盖（§18.5）。"""
+        config = self.load_structure_draft()
+        if config is None:
+            return None, []
+        report = self.load_structure_report()
+        if report is None:
+            return config, ["结构草稿缺少 structure.verify.json"]
+        if not report.passed:
+            return config, ["结构草稿校验未通过"]
+        if report.structure_sha256 != structure_sha256(config):
+            return config, ["结构草稿在通过校验后被修改"]
+        return config, check_structure_gate(config, page_ids)
+
     def _check_graph_gate(self, page_ids: list[str]) -> list[str]:
         """图产物完整（优化架构 v1.1 §6.1）：每个 .mmd 必须有 passed 的 .verify.json。"""
         errors: list[str] = []
@@ -467,7 +545,7 @@ def check_gate(payload: list[tuple[str, str, str]]) -> list[str]:
     errors: list[str] = []
     known = {page_id for page_id, _, _ in payload}
     for page_id, page_text, _ in payload:
-        for link in sorted(set(_INTERNAL_LINK.findall(page_text))):
+        for link in sorted(set(INTERNAL_LINK.findall(page_text))):
             if link not in known:
                 errors.append(f"{page_id}: 内部链接 {link} 指向不存在的页面")
 
@@ -480,6 +558,49 @@ def check_gate(payload: list[tuple[str, str, str]]) -> list[str]:
     return errors
 
 
+def check_structure_gate(config: WikiPlanConfig, page_ids: set[str]) -> list[str]:
+    """结构树与发布页面集必须相互覆盖（§6.1 图谱一致性同口径）。"""
+    assigned = list(dict.fromkeys(_structure_page_ids(config)))
+    errors: list[str] = []
+    unknown = sorted(set(assigned) - page_ids)
+    if unknown:
+        errors.append(
+            f"结构树引用了不在本次发布中的页面 {len(unknown)} 个：{'、'.join(unknown[:5])}"
+        )
+    missing = sorted(page_ids - set(assigned))
+    if missing:
+        errors.append(
+            f"{len(missing)} 个发布页面既未挂树也未标 unsectioned：{'、'.join(missing[:5])}"
+        )
+    return errors
+
+
+def check_graph_gate(graph: WikiGraph, page_ids: set[str]) -> list[str]:
+    """graph.json 的页面与 links_out 必须落在发布页面集内。"""
+    errors: list[str] = []
+    for page_id, links in sorted(graph.pages.items()):
+        if page_id not in page_ids:
+            errors.append(f"图谱包含不在发布中的页面 {page_id}")
+        outside = sorted(set(links.links_out) - page_ids)
+        if outside:
+            errors.append(f"页面 {page_id} 的 links_out 越界：{'、'.join(outside[:5])}")
+    return errors
+
+
+def _structure_page_ids(config: WikiPlanConfig) -> list[str]:
+    pages: list[str] = []
+
+    def walk(node: WikiSection) -> None:
+        pages.extend(node.pages)
+        for child in node.children:
+            walk(child)
+
+    for section in config.sections or []:
+        walk(section)
+    pages.extend(config.unsectioned)
+    return pages
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -489,4 +610,9 @@ def _write_json(path: Path, text: str) -> None:
     path.write_text(text + "\n", encoding="utf-8")
 
 
-__all__ = ["FilesystemPageStore", "check_gate"]
+__all__ = [
+    "FilesystemPageStore",
+    "check_gate",
+    "check_graph_gate",
+    "check_structure_gate",
+]
