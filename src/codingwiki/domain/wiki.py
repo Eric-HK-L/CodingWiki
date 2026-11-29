@@ -114,6 +114,9 @@ class PageMeta(_WikiModel):
     tags: list[str] = Field(default_factory=list)
     format_version: int = Field(default=1, ge=1)
     protection: PageProtection | None = None  # S39：None ≡ generated（存量页面兼容）
+    # S40a：结构规划层的导航元数据（允许演进类附加字段，存量页面默认值即兼容）
+    importance: Literal["high", "medium", "low"] = "medium"
+    related_pages: list[str] = Field(default_factory=list)
 
 
 class Claim(_WikiModel):

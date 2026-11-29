@@ -20,6 +20,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from codingwiki.backends.protocol import BackendResult, BackendStatus, TaskPacket
 from codingwiki.domain.front_matter import dump_front_matter
 from codingwiki.domain.wiki import PageMeta, PageStatus, TaskMeta
@@ -47,6 +49,14 @@ _SPEC_DRAFT_SYSTEM_PROMPT = """你是技术方案设计者，负责为已编号�
 - 任务最多 3 个文件、最多 300 行，文件只能取 evidence 的 impact.files；
 - 追溯矩阵每条需求恰好一行，code_location 必须来自证据的 path:line / symbol_id / wiki:page_id；
 - 只输出单个 JSON 对象，不输出 T-/D- 编号（由系统生成）。
+"""
+
+_STRUCTURE_SYSTEM_PROMPT = """你是 Wiki 结构规划者，负责在给定骨架上调整导航结构。
+- 不得新增、删除或改名任何页面；pages 必须与骨架完全一致；
+- section key 全树唯一，只能有一个根节点，树深不超过 3 级；
+- 同一页面只能挂在一个 section；
+- context/docs.md 只是组织提示，不是事实来源；
+- 只输出单个 JSON 对象，字段与骨架相同。
 """
 
 
@@ -198,6 +208,8 @@ class ApiBackend:
 def _task_kind(packet: TaskPacket) -> str:
     if (packet.workspace / "context" / "question.txt").is_file():
         return "ask"
+    if (packet.workspace / "context" / "skeleton.json").is_file():
+        return "structure"
     meta = _read_meta(packet.workspace)
     if meta.get("task_type") == "spec_extract":
         return "spec_extract"
@@ -267,6 +279,28 @@ def _build_request(backend: ApiBackend, packet: TaskPacket, kind: str) -> dict[s
             parts.append(f"# 上一轮校验失败原因（errors.json，必须逐条修正）\n{errors}")
         parts.append(f"# 输出 JSON 结构（严格遵守）\n{schema}")
         user = "\n\n".join(parts)
+    elif kind == "structure":
+        system = _STRUCTURE_SYSTEM_PROMPT
+        skeleton = _read(packet.workspace / "context" / "skeleton.json")
+        docs_path = packet.workspace / "context" / "docs.md"
+        docs = _read(docs_path) if docs_path.is_file() else ""
+        coverage_path = packet.workspace / "context" / "coverage.json"
+        coverage = _read(coverage_path) if coverage_path.is_file() else ""
+        schema = (
+            '{"pages": [{"page": "module/x", "goal": "...", "hints": [], "scope": [], '
+            '"importance": "high|medium|low", "related_pages": []}], '
+            '"sections": [{"key": "root", "title": "目录", "children": [], "pages": []}], '
+            '"unsectioned": [], "notes": []}'
+        )
+        user = "\n\n".join(
+            [
+                f"# 任务\n{task}",
+                f"# 确定性骨架（pages 必须完全一致）\n{skeleton}",
+                f"# 页面统计\n{coverage}",
+                f"# 文档摘要（仅组织提示，不进证据）\n{docs}",
+                f"# 输出 JSON 结构（严格遵守）\n{schema}",
+            ]
+        )
     else:
         context_parts = []
         for path in sorted((packet.workspace / "context").glob("*.json")):
@@ -395,6 +429,20 @@ def _write_outputs(
             json.dumps(draft, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         return ["output/draft.json"]
+
+    if kind == "structure":
+        pages = data.get("pages")
+        sections = data.get("sections")
+        if not isinstance(pages, list) or not isinstance(sections, list):
+            raise ValueError("structure 输出缺少 pages 或 sections 数组")
+        cleaned: dict[str, Any] = dict(data)
+        cleaned["pages"] = pages
+        cleaned["sections"] = sections
+        packet.output_dir.mkdir(parents=True, exist_ok=True)
+        (packet.output_dir / "structure.yaml").write_text(
+            yaml.safe_dump(cleaned, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        )
+        return ["output/structure.yaml"]
 
     if kind == "ask":
         answer = data.get("answer_markdown")

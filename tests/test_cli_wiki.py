@@ -86,6 +86,10 @@ def test_wiki_full_flow_end_to_end(tmp_path: Path) -> None:
     assert drafts.is_dir()
     assert (drafts / "overview.md").is_file()
     assert (drafts / "module").is_dir()
+    # S40a：结构草稿与导航元数据
+    assert (drafts.parent / "structure.yaml").is_file()
+    assert (drafts.parent / "structure.verify.json").is_file()
+    assert "importance:" in (drafts / "overview.md").read_text(encoding="utf-8")
 
     verify = _run(
         ["wiki", "verify", "--repo", "sample", "--config-dir", str(config_dir)],
@@ -110,6 +114,9 @@ def test_wiki_full_flow_end_to_end(tmp_path: Path) -> None:
     version = (site / "current").read_text(encoding="utf-8").strip()
     index_html = site / "versions" / version / "site" / "index.html"
     assert index_html.is_file()
+    version_dir = site / "versions" / version
+    assert (version_dir / "structure.json").is_file()
+    assert (version_dir / "graph.json").is_file()
     assert (index_html.parent / "pages" / "module" / "src.html").is_file()
     text = index_html.read_text(encoding="utf-8")
     assert "pages/module/src.html" in text
@@ -128,6 +135,28 @@ def test_wiki_full_flow_end_to_end(tmp_path: Path) -> None:
     assert status.returncode == 0, status.stderr
     assert "当前版本" in status.stdout
     assert "证据总数" in status.stdout
+
+
+def test_wiki_plan_stage_structure(tmp_path: Path) -> None:
+    config_dir, env = _prepare(tmp_path)
+
+    result = _run(
+        [
+            "wiki",
+            "plan",
+            "--repo",
+            "sample",
+            "--config-dir",
+            str(config_dir),
+            "--stage-structure",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "结构: sections=" in result.stdout
+    assert "校验=passed" in result.stdout
+    assert (tmp_path / ".cw" / "wiki" / "sample" / "drafts" / "structure.yaml").is_file()
 
 
 def test_wiki_generate_second_run_reuses_pages(tmp_path: Path) -> None:

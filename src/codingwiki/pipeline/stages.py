@@ -230,6 +230,11 @@ def stage_wiki(ctx: JobContext) -> str:
     from codingwiki.generate import CoveragePlanner, GeneratePipeline, TaskPackageBuilder
     from codingwiki.generate.cluster import ensure_module_map
     from codingwiki.generate.incremental import facts_loader
+    from codingwiki.generate.structure import (
+        navigation_map,
+        order_plan_by_structure,
+        prepare_structure,
+    )
     from codingwiki.publish import FilesystemPageStore
     from codingwiki.verify import PageVerifier
 
@@ -243,6 +248,22 @@ def stage_wiki(ctx: JobContext) -> str:
     plan = CoveragePlanner().plan(
         facts, store.load_deps(), module_map, old_facts_loader=facts_loader(ctx.repo.repo_id)
     )
+    # S40a：结构先行（骨架 + 模型草稿 + 人工合并 + 校验），失败即阶段失败
+    structure = prepare_structure(
+        facts,
+        plan,
+        module_map,
+        workdir,
+        backend,
+        ctx.repo.repo_id,
+        ctx.config_dir,
+        store=store,
+    )
+    if not structure.report.passed:
+        issues = "; ".join(issue.message for issue in structure.report.issues[:5])
+        raise RetryableError(f"结构校验未通过: {issues}")
+    plan = order_plan_by_structure(plan, structure.config)
+    navigation = navigation_map(structure.config)
     # S17 §15.5：run 的 wiki 阶段总是全量计划，清理不在计划内的旧页
     store.prune_drafts({t.page_id for t in plan.tasks})
 
@@ -254,6 +275,7 @@ def stage_wiki(ctx: JobContext) -> str:
         store=store,
         backend_name=backend_name,
         model_name=model_name,
+        navigation=navigation,
     )
     outcomes = pipeline.run_plan(plan, facts)
 
@@ -292,6 +314,25 @@ def stage_verify(ctx: JobContext) -> str:
             failed.append(page_id)
     if failed:
         raise RetryableError(f"复验失败 {len(failed)} 页: {', '.join(failed[:10])}")
+
+    config = store.load_structure_draft()
+    if config is not None:
+        from codingwiki.generate import CoveragePlanner
+        from codingwiki.generate.cluster import ensure_module_map
+        from codingwiki.verify.structure import StructureVerifier
+
+        module_map = ensure_module_map(facts, store.root)
+        plan = CoveragePlanner().plan(facts, store.load_deps(), module_map)
+        plan = plan.model_copy(
+            update={"tasks": [task for task in plan.tasks if task.page_id in config.page_ids]}
+        )
+        structure_report = StructureVerifier(plan, facts, module_map).verify(config)
+        if not structure_report.passed:
+            issues = "; ".join(issue.message for issue in structure_report.issues[:5])
+            raise RetryableError(f"结构复验失败: {issues}")
+        stored = store.load_structure_report()
+        if stored is None or stored.structure_sha256 != structure_report.structure_sha256:
+            raise RetryableError("结构草稿与校验报告不一致，请重新执行 wiki generate")
     return f"复验 {len(page_ids)} 页全部通过"
 
 
@@ -304,11 +345,13 @@ def _repo_wiki_target(ctx: JobContext, snapshot_id: str) -> RepoWikiTarget:
 
 def stage_publish(ctx: JobContext) -> str:
     """门禁检查后发布新版本并生成站点（失败时 current 指针不动）。"""
+    from codingwiki.generate.cluster import ensure_module_map
     from codingwiki.publish import FilesystemPageStore
 
     facts = ctx.facts or load_facts_or_raise(ctx.repo.repo_id)
     workdir = wiki_workdir(ctx.repo.repo_id, ctx.config_dir, "")
     store = FilesystemPageStore(ctx.repo.repo_id)
+    module_map = ensure_module_map(facts, store.root)
     profile: dict[str, object] = {
         "files": len(facts.files),
         "symbols": facts.symbol_count,
@@ -324,6 +367,7 @@ def stage_publish(ctx: JobContext) -> str:
         site_profile=profile,
         facts=facts,
         repo_wiki=_repo_wiki_target(ctx, facts.snapshot_id),
+        module_map=module_map,
     )
     counts = index.status_counts
     return (

@@ -28,6 +28,7 @@ from codingwiki.config import load_config, load_repo_config
 from codingwiki.config.models import AppConfig, EmbeddingSettings
 from codingwiki.domain.facts import RepoFacts
 from codingwiki.domain.job import StageName, StageStatus
+from codingwiki.domain.wiki_plan import WikiSection
 from codingwiki.errors import (
     CodingWikiError,
     ExitCode,
@@ -114,6 +115,11 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument("--repo", required=True, help="仓库 ID")
     plan_parser.add_argument("--max-tasks", type=int, default=0, help="任务预算；0 表示不限")
     plan_parser.add_argument("--config-dir", default="configs/repos", help="仓库配置目录")
+    plan_parser.add_argument(
+        "--stage-structure",
+        action="store_true",
+        help="同时生成结构树并写入草稿区（不调模型；草稿区已有页面时只覆盖这些页面）",
+    )
     plan_parser.set_defaults(handler=_cmd_wiki_plan)
 
     generate_parser = wiki_subcommands.add_parser("generate", help="生成并校验页面（含修复循环）")
@@ -724,12 +730,64 @@ def _cmd_wiki_plan(args: argparse.Namespace) -> int:
         + "，".join(f"{grade} {count}" for grade, count in sorted(grades.items()))
     )
     print(f"落盘: {path}")
+
+    if args.stage_structure:
+        from codingwiki.backends import MockBackend
+        from codingwiki.generate.structure import prepare_structure
+
+        page_ids: set[str] | None = None
+        draft_ids = set(store.list_drafts())
+        if draft_ids:
+            page_ids = draft_ids & {task.page_id for task in plan.tasks}
+        workdir = wiki_workdir(args.repo, args.config_dir, "")
+        result = prepare_structure(
+            facts,
+            plan,
+            module_map,
+            workdir,
+            MockBackend(),
+            args.repo,
+            args.config_dir,
+            store=store,
+            page_ids=page_ids,
+            use_draft=False,
+        )
+        config = result.config
+        section_count = _section_count(config.sections)
+        attached = len(config.page_ids - set(config.unsectioned))
+        print(
+            f"结构: sections={section_count}, 页面={len(config.page_ids)}, "
+            f"挂树={attached}, unsectioned={len(config.unsectioned)}, "
+            f"校验={result.report.status}"
+        )
+        if result.skipped:
+            print(
+                f"跳过计划页（草稿区无对应页面）{len(result.skipped)} 个: "
+                + ", ".join(result.skipped[:10])
+            )
+        if not result.report.passed:
+            for issue in result.report.issues[:10]:
+                print(f"  [{issue.rule}] {issue.message}")
+            return int(ExitCode.RETRYABLE)
+        print(f"结构草稿: {store.root / 'drafts' / 'structure.yaml'}")
     return int(ExitCode.OK)
+
+
+def _section_count(sections: list[WikiSection] | None) -> int:
+    count = 0
+    for section in sections or []:
+        count += 1 + _section_count(section.children)
+    return count
 
 
 def _cmd_wiki_generate(args: argparse.Namespace) -> int:
     logger = get_logger("cli.wiki_generate")
     from codingwiki.generate import CoveragePlanner, GeneratePipeline, TaskPackageBuilder
+    from codingwiki.generate.structure import (
+        navigation_map,
+        order_plan_by_structure,
+        prepare_structure,
+    )
     from codingwiki.publish import FilesystemPageStore
     from codingwiki.verify import PageVerifier
 
@@ -744,6 +802,24 @@ def _cmd_wiki_generate(args: argparse.Namespace) -> int:
     plan = CoveragePlanner(max_tasks=args.max_tasks).plan(
         facts, store.load_deps(), module_map, old_facts_loader=facts_loader(args.repo)
     )
+
+    # S40a：结构先行（骨架 + 模型草稿 + 人工合并 + 校验），再按树序生成
+    structure = prepare_structure(
+        facts,
+        plan,
+        module_map,
+        workdir,
+        backend,
+        args.repo,
+        args.config_dir,
+        store=store,
+    )
+    if not structure.report.passed:
+        for issue in structure.report.issues[:10]:
+            print(f"结构校验失败 [{issue.rule}] {issue.message}")
+        return int(ExitCode.RETRYABLE)
+    plan = order_plan_by_structure(plan, structure.config)
+    navigation = navigation_map(structure.config)
 
     # S17 §15.5：全量计划时清理不在计划内的旧页（接口页按目录聚合后 ID 会迁移）
     if args.max_tasks == 0:
@@ -761,6 +837,7 @@ def _cmd_wiki_generate(args: argparse.Namespace) -> int:
         backend_name=backend_name,
         model_name=model_name,
         max_workers=args.workers,
+        navigation=navigation,
     )
     outcomes = pipeline.run_plan(plan, facts)
 
@@ -888,15 +965,39 @@ def _cmd_wiki_verify(args: argparse.Namespace) -> int:
     if failed:
         print("失败页面: " + ", ".join(failed[:10]))
         return int(ExitCode.RETRYABLE)
+
+    config = store.load_structure_draft()
+    if config is not None:
+        from codingwiki.generate import CoveragePlanner
+        from codingwiki.generate.cluster import ensure_module_map
+        from codingwiki.verify.structure import StructureVerifier
+
+        module_map = ensure_module_map(facts, store.root)
+        plan = CoveragePlanner().plan(facts, store.load_deps(), module_map)
+        plan = plan.model_copy(
+            update={"tasks": [task for task in plan.tasks if task.page_id in config.page_ids]}
+        )
+        structure_report = StructureVerifier(plan, facts, module_map).verify(config)
+        print(f"结构复验: {structure_report.status}，issues={len(structure_report.issues)}")
+        if not structure_report.passed:
+            for issue in structure_report.issues[:10]:
+                print(f"  [{issue.rule}] {issue.message}")
+            return int(ExitCode.RETRYABLE)
+        stored = store.load_structure_report()
+        if stored is None or stored.structure_sha256 != structure_report.structure_sha256:
+            print("结构草稿与校验报告不一致，请重新执行 wiki generate")
+            return int(ExitCode.RETRYABLE)
     return int(ExitCode.OK)
 
 
 def _cmd_wiki_publish(args: argparse.Namespace) -> int:
+    from codingwiki.generate.cluster import ensure_module_map
     from codingwiki.publish import FilesystemPageStore
 
     facts = load_facts_or_raise(args.repo)
     workdir = wiki_workdir(args.repo, args.config_dir, "")
     store = FilesystemPageStore(args.repo)
+    module_map = ensure_module_map(facts, store.root)
     profile: dict[str, object] = {
         "files": len(facts.files),
         "symbols": facts.symbol_count,
@@ -912,6 +1013,7 @@ def _cmd_wiki_publish(args: argparse.Namespace) -> int:
         site_profile=profile,
         facts=facts,
         repo_wiki=_repo_wiki_target(args.repo, args.config_dir, facts.snapshot_id),
+        module_map=module_map,
     )
     counts = index.status_counts
     version_dir = store.version_dir(index.version_id)

@@ -61,4 +61,34 @@ class GraphVerifyReport(_GraphModel):
         return self.status == "passed"
 
 
-__all__ = ["GraphDoc", "GraphKind", "GraphSource", "GraphVerifyReport"]
+class WikiPageLinks(_GraphModel):
+    """页面引用图谱中的一个页面节点（S40a）。"""
+
+    links_out: list[str] = Field(default_factory=list)
+    links_in: list[str] = Field(default_factory=list)
+    kind: str = ""
+
+
+class WikiModuleEntry(_GraphModel):
+    """模块节点：对应页面与协作模块（S40a）。"""
+
+    pages: list[str] = Field(default_factory=list)
+    deps: list[str] = Field(default_factory=list)
+
+
+class WikiGraph(_GraphModel):
+    """页面引用图谱（versions/<ver>/graph.json），纵向结构树之外的横向导航数据源。"""
+
+    pages: dict[str, WikiPageLinks] = Field(default_factory=dict)
+    modules: dict[str, WikiModuleEntry] = Field(default_factory=dict)
+
+
+__all__ = [
+    "GraphDoc",
+    "GraphKind",
+    "GraphSource",
+    "GraphVerifyReport",
+    "WikiGraph",
+    "WikiModuleEntry",
+    "WikiPageLinks",
+]

@@ -49,6 +49,7 @@ from codingwiki.generate.incremental import (
 )
 from codingwiki.generate.package import TaskPackageBuilder
 from codingwiki.generate.plan import scope_files
+from codingwiki.generate.structure import PageNavigation
 from codingwiki.publish.merge import PageMerger, dump_page, load_page, refresh_snapshot
 from codingwiki.publish.store import FilesystemPageStore
 from codingwiki.verify.graphs import GraphVerifier
@@ -114,6 +115,7 @@ class GeneratePipeline:
         backend_name: str = "mock",
         model_name: str = "",
         max_workers: int = 1,
+        navigation: dict[str, PageNavigation] | None = None,
     ) -> None:
         self._backend = backend
         self._builder = builder
@@ -123,6 +125,7 @@ class GeneratePipeline:
         self._backend_name = backend_name
         self._model_name = model_name
         self._max_workers = max(1, max_workers)
+        self._navigation = navigation or {}
         self._merger = PageMerger()
         self._deps_cache: dict[str, PageDeps] | None = None
 
@@ -172,7 +175,9 @@ class GeneratePipeline:
         两项都成立才做快照刷新（正文逐字节不变），否则返回升级后的任务交给重生成。
         """
         old = self._load_old(task.page_id)
-        if old is None or old.meta.snapshot_id == facts.snapshot_id:
+        if old is None:
+            return TaskOutcome(task, PageStatus.VERIFIED, attempts=0, reused=True)
+        if old.meta.snapshot_id == facts.snapshot_id and not self._navigation_dirty(old):
             return TaskOutcome(task, PageStatus.VERIFIED, attempts=0, reused=True)
         upgraded = task.model_copy(update={"reuse": False, "change_grade": GRADE_MEDIUM})
         old_deps = old.deps or self._build_deps(old.meta, facts, task, module_map, old.page_text)
@@ -183,6 +188,7 @@ class GeneratePipeline:
             old.page_text, old.result_text, old.meta.snapshot_id, facts.snapshot_id
         )
         meta = old.meta.model_copy(update={"snapshot_id": facts.snapshot_id})
+        text, result_text = self._with_navigation(text, result_text, meta)
         report = self._verifier.verify(text, result_text, meta)
         if report.status != "passed":
             # 复验失败一律升级重生成：依赖未变（change_grade 为空）与 low 分级共用同一条
@@ -257,6 +263,7 @@ class GeneratePipeline:
                 ]
                 last_report = _failed_report(task.page_id, previous_errors)
                 continue
+            page_text, result_text = self._with_navigation(page_text, result_text, meta)
             report = self._verifier.verify(page_text, result_text, meta)
             report = _enforce_strict(report)
             last_report = report
@@ -332,6 +339,7 @@ class GeneratePipeline:
             snapshot=facts.snapshot_id,
         )
         text, result_text = dump_page(page)
+        text, result_text = self._with_navigation(text, result_text, rebind.meta)
         report = self._verifier.verify(text, result_text, rebind.meta)
         if report.status != "passed":
             return TaskOutcome(task, PageStatus.FAILED, attempts=0, report=report)
@@ -380,12 +388,41 @@ class GeneratePipeline:
             affected=affected,
         )
         merged_text, merged_result = dump_page(merged)
+        merged_text, merged_result = self._with_navigation(merged_text, merged_result, rebind.meta)
         return (
             merged_text,
             merged_result,
             rebind.meta,
             self._verifier.verify(merged_text, merged_result, rebind.meta),
         )
+
+    def _navigation_dirty(self, old: _OldPage) -> bool:
+        """同快照复用时，导航元数据（importance / related_pages）是否需要刷新。"""
+        nav = self._navigation.get(old.page_id)
+        if nav is None:
+            return False
+        return old.page.meta.importance != nav.importance or list(
+            old.page.meta.related_pages
+        ) != list(nav.related_pages)
+
+    def _with_navigation(self, page_text: str, result_text: str, meta: TaskMeta) -> tuple[str, str]:
+        """把结构规划层的导航元数据写进 front matter（校验前完成，保证哈希一致）。"""
+        nav = self._navigation.get(meta.page_id)
+        if nav is None:
+            return page_text, result_text
+        try:
+            page = load_page(page_text, result_text)
+        except (InputError, ValueError):
+            return page_text, result_text
+        updates: dict[str, object] = {}
+        if page.meta.importance != nav.importance:
+            updates["importance"] = nav.importance
+        if list(page.meta.related_pages) != list(nav.related_pages):
+            updates["related_pages"] = list(nav.related_pages)
+        if not updates:
+            return page_text, result_text
+        updated = page.model_copy(update={"meta": page.meta.model_copy(update=updates)})
+        return dump_page(updated)
 
     def _load_old(self, page_id: str) -> _OldPage | None:
         """读草稿区旧页；页面缺失返回 None，front matter 损坏则如实报错（不静默覆盖）。"""
