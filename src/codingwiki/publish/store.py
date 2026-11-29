@@ -398,6 +398,19 @@ class FilesystemPageStore:
             pages.append((entry.page_id, entry.title, path.read_text(encoding="utf-8")))
         return pages
 
+    def load_published_structure(self, version_id: str | None = None) -> WikiPlanConfig | None:
+        """读取发布版本内的 structure.json（站点/索引共用）；缺失或损坏返回 None。"""
+        version = version_id or self.current_version()
+        if version is None:
+            return None
+        path = self._root / "versions" / version / "structure.json"
+        if not path.is_file():
+            return None
+        try:
+            return WikiPlanConfig.model_validate_json(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
     def load_published_payload(self, version_id: str | None = None) -> list[tuple[str, str, str]]:
         """读取发布页原文与 result.json：(page_id, page_text, result_text)，供 Repo Wiki 导出。"""
         version = version_id or self.current_version()

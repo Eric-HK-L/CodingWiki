@@ -10,8 +10,9 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from codingwiki.domain.facts import RepoFacts, SymbolKind
+from codingwiki.domain.facts import RepoFacts, SymbolFact, SymbolKind
 from codingwiki.domain.rag import Chunk
+from codingwiki.domain.wiki_plan import WikiPlanConfig, WikiSection
 
 # 词元数难以精确计量，用字符近似：代码约 4 字符/词元 → 1200 词元 ≈ 4800 字符
 _MAX_CHUNK_CHARS = 4800
@@ -30,6 +31,9 @@ _CHUNK_KINDS = {
     SymbolKind.TYPE_ALIAS,
 }
 
+# 长容器块优先按子符号 AST 边界切分（S41）
+_CONTAINER_KINDS = {SymbolKind.CLASS, SymbolKind.STRUCT, SymbolKind.ENUM}
+
 
 class ChunkBuilder:
     """从事实 + 工作树 + 已发布 Wiki 页构建切块。"""
@@ -38,20 +42,30 @@ class ChunkBuilder:
         self._workdir = workdir.resolve()
         self._file_cache: dict[str, list[str]] = {}
         self._module_map: dict[str, str] = {}
+        self._section_paths: dict[str, list[str]] = {}
 
     def build(
         self,
         facts: RepoFacts,
         wiki_pages: list[tuple[str, str, str]] | None = None,
+        structure: WikiPlanConfig | None = None,
     ) -> list[Chunk]:
         self._module_map = {f.path: f.module for f in facts.files}
+        self._section_paths = _structure_paths(structure)
         chunks: list[Chunk] = []
         chunks += self._code_chunks(facts)
         chunks += self._build_chunks(facts)
         chunks += self._config_chunks(facts)
         chunks += self._test_chunks(facts)
         for page_id, title, text in wiki_pages or []:
-            chunks += _wiki_chunks(facts.repo_id, facts.snapshot_id, page_id, title, text)
+            chunks += _wiki_chunks(
+                facts.repo_id,
+                facts.snapshot_id,
+                page_id,
+                title,
+                text,
+                section_path=self._section_paths.get(page_id),
+            )
         # 事实层可能因宏展开等原因产出重复符号（真实仓库实测），按 chunk_id 去重保留首个
         seen: set[str] = set()
         unique: list[Chunk] = []
@@ -73,11 +87,18 @@ class ChunkBuilder:
                 lines = self._read(facts, file.path)
                 if not lines:
                     continue
+                prefix = f"{file.path} {sym.qualified_name}\n{sym.signature}".strip()
                 body = "\n".join(lines[sym.line - 1 : sym.end_line])
-                text = f"{file.path} {sym.qualified_name}\n{sym.signature}\n{body}".strip()
+                text = f"{prefix}\n{body}".strip()
                 if not text:
                     continue
-                for part_index, part in enumerate(_split_long(text)):
+                header = _header(
+                    ("module", file.module),
+                    ("file", file.path),
+                    ("symbol", sym.qualified_name),
+                )
+                parts = _code_parts(sym, text, prefix, lines, file.symbols)
+                for part_index, part in enumerate(parts):
                     chunks.append(
                         Chunk(
                             chunk_id=_chunk_id(
@@ -99,6 +120,7 @@ class ChunkBuilder:
                             start_line=sym.line,
                             end_line=sym.end_line,
                             trust_tier="code",
+                            context_header=header,
                         )
                     )
         return chunks
@@ -108,6 +130,7 @@ class ChunkBuilder:
         for target in facts.build_targets:
             if not target.name:
                 continue
+            module = self._module_of(target.path)
             lines = [
                 f"构建目标 {target.name}（{target.kind}，{target.build_system}）",
                 f"定义于 {target.path}:{target.line}" if target.path else "",
@@ -125,12 +148,15 @@ class ChunkBuilder:
                     repo_id=facts.repo_id,
                     snapshot_id=facts.snapshot_id,
                     file=target.path,
-                    module=self._module_of(target.path),
+                    module=module,
                     title=f"构建目标 {target.name}",
                     text="\n".join(x for x in lines if x),
                     start_line=target.line,
                     end_line=target.line,
                     trust_tier="fact",
+                    context_header=_header(
+                        ("module", module), ("file", target.path), ("build", target.name)
+                    ),
                 )
             )
         return chunks
@@ -156,6 +182,11 @@ class ChunkBuilder:
                     start_line=cfg.line,
                     end_line=cfg.line,
                     trust_tier="fact",
+                    context_header=_header(
+                        ("module", self._module_of(cfg.path)),
+                        ("file", cfg.path),
+                        ("config", cfg.key),
+                    ),
                 )
             )
         chunks = [
@@ -169,6 +200,9 @@ class ChunkBuilder:
                 title=f"配置文件 {path}",
                 text=f"配置文件 {path} 包含键:\n" + "\n".join(sorted(keys)[:50]),
                 trust_tier="fact",
+                context_header=_header(
+                    ("module", self._module_of(path)), ("file", path), ("config", path)
+                ),
             )
             for path, keys in sorted(by_file.items())
         ]
@@ -188,6 +222,11 @@ class ChunkBuilder:
                 start_line=test.line,
                 end_line=test.line,
                 trust_tier="fact",
+                context_header=_header(
+                    ("module", self._module_of(test.path)),
+                    ("file", test.path),
+                    ("test", test.name),
+                ),
             )
             for test in facts.tests
             if test.name
@@ -214,13 +253,20 @@ class ChunkBuilder:
 
 
 def _wiki_chunks(
-    repo_id: str, snapshot_id: str, page_id: str, title: str, text: str
+    repo_id: str,
+    snapshot_id: str,
+    page_id: str,
+    title: str,
+    text: str,
+    *,
+    section_path: list[str] | None = None,
 ) -> list[Chunk]:
     """按 Markdown 标题层级切 Wiki 页，保留标题路径（10.3.2）。"""
     text = _strip_front_matter(text)
     chunks: list[Chunk] = []
     section: list[str] = []
     heading_path: list[str] = []
+    header = _header(("section", " / ".join(section_path or [])), ("page", title))
 
     def flush() -> None:
         body = "\n".join(section).strip()
@@ -238,6 +284,7 @@ def _wiki_chunks(
                 text=body,
                 trust_tier="wiki",
                 page_id=page_id,
+                context_header=header,
             )
         )
 
@@ -252,6 +299,71 @@ def _wiki_chunks(
             section.append(line)
     flush()
     return chunks
+
+
+def _header(*parts: tuple[str, str]) -> str:
+    """上下文头：空值段跳过，`key: value` 以 ` / ` 连接（S41）。"""
+    return " / ".join(f"{key}: {value}" for key, value in parts if value.strip())
+
+
+def _structure_paths(structure: WikiPlanConfig | None) -> dict[str, list[str]]:
+    """page_id → 根到所属节点的 section 标题链（与站点面包屑同口径）。"""
+    if structure is None or not structure.sections:
+        return {}
+    paths: dict[str, list[str]] = {}
+
+    def walk(node: WikiSection, trail: list[str]) -> None:
+        here = [*trail, node.title]
+        for page_id in node.pages:
+            paths[page_id] = here
+        for child in node.children:
+            walk(child, here)
+
+    for root in structure.sections:
+        walk(root, [])
+    return paths
+
+
+def _code_parts(
+    symbol: SymbolFact,
+    text: str,
+    prefix: str,
+    lines: list[str],
+    symbols: list[SymbolFact],
+) -> list[str]:
+    """代码块切分：长容器优先按子符号 AST 边界，否则按行折分（S41）。"""
+    if len(text) <= _MAX_CHUNK_CHARS:
+        return [text]
+    if symbol.kind not in _CONTAINER_KINDS:
+        return _split_long(text)
+    child_lines = [
+        child.line
+        for child in symbols
+        if child is not symbol
+        and symbol.line < child.line <= symbol.end_line
+        and (
+            child.parent == symbol.qualified_name
+            or child.qualified_name.startswith(f"{symbol.qualified_name}::")
+            or child.qualified_name.startswith(f"{symbol.qualified_name}.")
+        )
+    ]
+    segments = _ast_split(lines, symbol.line, symbol.end_line, child_lines)
+    parts = [f"{prefix}\n{segment}".strip() for segment in segments]
+    return parts if len(parts) > 1 else _split_long(text)
+
+
+def _ast_split(lines: list[str], start: int, end: int, child_lines: list[int]) -> list[str]:
+    """按子符号起始行切分容器（1-based 闭区间）；无有效切点返回空列表。"""
+    cuts = sorted({line for line in child_lines if start < line <= end})
+    if not cuts:
+        return []
+    bounds = [start, *cuts]
+    segments: list[str] = []
+    for index, begin in enumerate(bounds):
+        finish = bounds[index + 1] - 1 if index + 1 < len(bounds) else end
+        if finish >= begin:
+            segments.append("\n".join(lines[begin - 1 : finish]))
+    return [segment for segment in segments if segment.strip()]
 
 
 def _strip_front_matter(text: str) -> str:

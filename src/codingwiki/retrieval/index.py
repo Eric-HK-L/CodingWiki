@@ -11,8 +11,9 @@ from array import array
 from datetime import UTC, datetime
 from pathlib import Path
 
-from codingwiki.domain.rag import Chunk, IndexMeta
+from codingwiki.domain.rag import AnnMeta, Chunk, IndexMeta
 from codingwiki.errors import InputError
+from codingwiki.retrieval.ann import AnnIndex, load_ann
 
 
 class FilesystemIndexStore:
@@ -30,12 +31,16 @@ class FilesystemIndexStore:
         embedding_model: str,
         dim: int,
         vocab_size: int,
+        *,
+        ann: AnnIndex | None = None,
     ) -> IndexMeta:
         """写入新版本索引并原子切换 current。chunks 与 vectors 必须等长。"""
         if len(chunks) != len(vectors):
             raise InputError(f"切块数 {len(chunks)} 与向量数 {len(vectors)} 不一致")
         if not chunks:
             raise InputError("没有任何切块，拒绝建立空索引")
+        if ann is not None and ann.count != len(chunks):
+            raise InputError(f"ANN 记录 {ann.count} 条，与切块数 {len(chunks)} 不一致")
         for vec in vectors:
             if len(vec) != dim:
                 raise InputError(f"向量维度 {len(vec)} 与声明的 dim={dim} 不一致")
@@ -62,6 +67,11 @@ class FilesystemIndexStore:
         flat = array("f", (v for vec in vectors for v in vec))
         (index_dir / "vectors.bin").write_bytes(flat.tobytes())
 
+        ann_meta: AnnMeta | None = None
+        if ann is not None:
+            ann.save(index_dir / "ann.bin")
+            ann_meta = AnnMeta(kind=ann.kind, params=dict(ann.params), count=ann.count)
+
         meta = IndexMeta(
             index_id=index_id,
             repo_id=self._repo_id,
@@ -70,6 +80,7 @@ class FilesystemIndexStore:
             dim=dim,
             chunk_count=len(chunks),
             vocab_size=vocab_size,
+            ann=ann_meta,
         )
         (index_dir / "index.json").write_text(meta.model_dump_json(indent=2), encoding="utf-8")
 
@@ -121,6 +132,16 @@ class FilesystemIndexStore:
         return sorted(
             p.name for p in self._root.iterdir() if p.is_dir() and (p / "index.json").is_file()
         )
+
+    def ann_path(self, index_id: str) -> Path:
+        """ANN 产物路径（版本目录内 ann.bin；可能不存在）。"""
+        return self._root / index_id / "ann.bin"
+
+    def load_ann_for(self, meta: IndexMeta) -> AnnIndex | None:
+        """按 IndexMeta 加载 ANN。无 ann 字段/文件缺失/依赖缺失均返回 None。"""
+        if meta.ann is None:
+            return None
+        return load_ann(self.ann_path(meta.index_id), dim=meta.dim, kind=meta.ann.kind)
 
 
 __all__ = ["FilesystemIndexStore"]

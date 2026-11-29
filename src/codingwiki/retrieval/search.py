@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 
 from codingwiki.domain.rag import TIER_ORDER, Chunk, SearchFilters, SearchHit
+from codingwiki.retrieval.ann import AnnIndex
 from codingwiki.retrieval.bm25 import Bm25Index
 from codingwiki.retrieval.embed import EmbeddingBackend, cosine
 from codingwiki.retrieval.rerank import RerankerBackend
@@ -40,6 +41,7 @@ class HybridSearcher:
         reranker: RerankerBackend | None = None,
         rerank_pool: int = 20,
         min_vector_score: float | None = None,
+        ann: AnnIndex | None = None,
     ) -> None:
         if len(chunks) != len(vectors):
             raise ValueError("chunks 与 vectors 长度不一致")
@@ -49,8 +51,9 @@ class HybridSearcher:
         self._reranker = reranker
         self._rerank_pool = max(1, rerank_pool)
         self._min_score_override = min_vector_score
-        # 文本 = 标题 + 正文，标题命中（符号名/页面标题）应更强
-        texts = [f"{c.title}\n{c.text}" for c in chunks]
+        self._ann = ann
+        # 文本 = 上下文头 + 标题 + 正文（header 为空时与旧行为一致）
+        texts = [c.embedding_text for c in chunks]
         self._bm25 = bm25 or Bm25Index(texts)
         self._texts_lower = [t.lower() for t in texts]
 
@@ -83,12 +86,7 @@ class HybridSearcher:
         bm25_rank = _competition_ranks(bm25_hits)
 
         query_vec = self._embedder.embed([query])[0]
-        sims = [(i, cosine(query_vec, vec)) for i, vec in enumerate(self._vectors)]
-        sims = [x for x in sims if x[1] > 0.0]
-        sims.sort(key=lambda x: (-x[1], x[0]))
-        if allowed is not None:
-            sims = [x for x in sims if x[0] in allowed]
-        top_sims = sims[:per_channel]
+        top_sims = self._vector_hits(query_vec, per_channel, allowed)
         vector_rank = _competition_ranks(top_sims)
         vector_score = {idx: s for idx, s in top_sims}
 
@@ -119,6 +117,42 @@ class HybridSearcher:
         if self._reranker is None or not hits:
             return hits[:top_k]
         return self._rerank(query, hits, top_k)
+
+    def _vector_hits(
+        self,
+        query_vec: list[float],
+        per_channel: int,
+        allowed: frozenset[int] | None,
+    ) -> list[tuple[int, float]]:
+        """向量路候选。ANN 下 filters 非空时 overfetch ×4，不足再 ×8 重试一轮（§20.5）。"""
+        if self._ann is None:
+            sims = [(i, cosine(query_vec, vec)) for i, vec in enumerate(self._vectors)]
+            sims = [x for x in sims if x[1] > 0.0]
+            sims.sort(key=lambda x: (-x[1], x[0]))
+            if allowed is not None:
+                sims = [x for x in sims if x[0] in allowed]
+            return sims[:per_channel]
+
+        factor = 1 if allowed is None else 4
+        hits = self._ann_sims(query_vec, per_channel * factor, allowed)
+        if allowed is not None and len(hits) < per_channel:
+            hits = self._ann_sims(query_vec, per_channel * 8, allowed)
+        return hits[:per_channel]
+
+    def _ann_sims(
+        self,
+        query_vec: list[float],
+        k: int,
+        allowed: frozenset[int] | None,
+    ) -> list[tuple[int, float]]:
+        if self._ann is None:  # pragma: no cover - 由 _vector_hits 保证
+            return []
+        sims = [(idx, max(0.0, 1.0 - dist)) for idx, dist in self._ann.search(query_vec, k)]
+        sims = [x for x in sims if x[1] > 0.0]
+        sims.sort(key=lambda x: (-x[1], x[0]))
+        if allowed is not None:
+            sims = [x for x in sims if x[0] in allowed]
+        return sims
 
     def _filter_indexes(self, filters: SearchFilters) -> list[int]:
         """按过滤条件算出允许参与检索的块下标；六个条件取交集。"""
