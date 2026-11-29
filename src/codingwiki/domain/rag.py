@@ -31,6 +31,15 @@ class Chunk(_WikiModel):
     end_line: int = Field(default=0, ge=0)
     trust_tier: str  # wiki / fact / code
     page_id: str = ""  # wiki 块所属页面
+    # 面包屑（module/file/symbol、section/page）；只进嵌入与 BM25，不进 reference（S41）
+    context_header: str = ""
+
+    @property
+    def embedding_text(self) -> str:
+        """嵌入与 BM25 共用文本。header 为空时与 S40 的「标题 + 正文」逐字一致。"""
+        if self.context_header:
+            return f"{self.context_header}\n{self.title}\n{self.text}"
+        return f"{self.title}\n{self.text}"
 
     @property
     def reference(self) -> str:
@@ -68,6 +77,14 @@ class SearchFilters(_WikiModel):
         )
 
 
+class AnnMeta(_WikiModel):
+    """ANN 产物元数据（S41）。index.json 的 ann 字段；缺失表示只有精确检索。"""
+
+    kind: str = "hnsw"
+    params: dict[str, int] = Field(default_factory=lambda: {"M": 16, "ef": 64})
+    count: int = Field(default=0, ge=0)
+
+
 class IndexMeta(_WikiModel):
     """index.json：索引版本元数据，绑定快照与嵌入模型。"""
 
@@ -78,6 +95,7 @@ class IndexMeta(_WikiModel):
     dim: int = Field(ge=1)
     chunk_count: int = Field(ge=0)
     vocab_size: int = Field(ge=0)
+    ann: AnnMeta | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -129,6 +147,7 @@ class AskOutcome(_WikiModel):
 
 
 __all__ = [
+    "AnnMeta",
     "AnswerResult",
     "AskOutcome",
     "Chunk",

@@ -243,6 +243,16 @@ def build_parser() -> argparse.ArgumentParser:
     index_build_parser.add_argument("--batch-size", type=int, default=0, help="覆盖批大小")
     index_build_parser.add_argument("--max-length", type=int, default=0, help="覆盖最大序列长度")
     index_build_parser.add_argument("--dim", type=int, default=0, help="覆盖向量维度")
+    index_build_parser.add_argument(
+        "--full", action="store_true", help="强制全量重嵌（默认复用未变块向量）"
+    )
+    ann_group = index_build_parser.add_mutually_exclusive_group()
+    ann_group.add_argument(
+        "--ann", dest="ann", action="store_true", default=None, help="强制构建 ANN（默认自动）"
+    )
+    ann_group.add_argument(
+        "--no-ann", dest="ann", action="store_false", help="不构建 ANN，检索使用精确余弦"
+    )
     index_build_parser.set_defaults(handler=_cmd_index_build)
 
     search_parser = subcommands.add_parser("search", help="混合检索：BM25 + 向量 + RRF（S5）")
@@ -254,6 +264,9 @@ def build_parser() -> argparse.ArgumentParser:
     search_parser.add_argument("--module", default="", help="按模块精确过滤（S7 SearchFilters）")
     search_parser.add_argument(
         "--file-prefix", default="", help="按文件路径前缀过滤（S7 SearchFilters）"
+    )
+    search_parser.add_argument(
+        "--exact", action="store_true", help="强制暴力余弦，跳过 ANN（S41 对照用）"
     )
     search_parser.set_defaults(handler=_cmd_search)
 
@@ -1877,14 +1890,17 @@ def _embed_progress(total_hint: int = 0) -> Callable[[int, int], None]:
 def _cmd_index_build(args: argparse.Namespace) -> int:
     from codingwiki.publish import FilesystemPageStore
     from codingwiki.retrieval import Bm25Index, ChunkBuilder, FilesystemIndexStore
+    from codingwiki.retrieval.build import build_vectors, select_ann
     from codingwiki.retrieval.registry import create_embedder
     from codingwiki.spec import load_doc_chunks
 
     facts = load_facts_or_raise(args.repo)
     workdir = wiki_workdir(args.repo, args.config_dir, args.workdir)
-    wiki_pages = FilesystemPageStore(args.repo).load_published_pages()
+    page_store = FilesystemPageStore(args.repo)
+    wiki_pages = page_store.load_published_pages()
+    structure = page_store.load_published_structure()
 
-    chunks = ChunkBuilder(workdir).build(facts, wiki_pages)
+    chunks = ChunkBuilder(workdir).build(facts, wiki_pages, structure)
     # 需求文档块与代码块共用索引，通过 source_types=("doc",) 隔离（架构 阶段2 §4）
     doc_chunks = load_doc_chunks(args.repo, facts.snapshot_id)
     chunks += doc_chunks
@@ -1904,12 +1920,36 @@ def _cmd_index_build(args: argparse.Namespace) -> int:
         dim=args.dim or (0 if is_hash else settings.dimension),
         progress=_embed_progress(len(chunks)),
     )
-    texts = [f"{c.title}\n{c.text}" for c in chunks]
-    vocab_size = Bm25Index(texts).vocab_size
-    vectors = embedder.embed(texts)
 
     store = FilesystemIndexStore(args.repo)
-    meta = store.save(chunks, vectors, embedder.name, embedder.dim, vocab_size)
+    try:
+        previous = store.load()
+    except InputError:
+        previous = None
+    vectors, stats = build_vectors(
+        chunks, embedder, previous=previous, full=getattr(args, "full", False)
+    )
+
+    texts = [chunk.embedding_text for chunk in chunks]
+    vocab_size = Bm25Index(texts).vocab_size
+    want_ann = getattr(args, "ann", None) is not False
+    previous_ann = None
+    if want_ann and previous is not None and previous[0].ann is not None and stats.reembedded == 0:
+        previous_ann = store.load_ann_for(previous[0])
+    ann = (
+        select_ann(
+            chunks,
+            vectors,
+            dim=embedder.dim,
+            stats=stats,
+            previous=previous,
+            previous_ann=previous_ann,
+        )
+        if want_ann
+        else None
+    )
+    meta = store.save(chunks, vectors, embedder.name, embedder.dim, vocab_size, ann=ann)
+
     tiers: dict[str, int] = {}
     for chunk in chunks:
         tiers[chunk.trust_tier] = tiers.get(chunk.trust_tier, 0) + 1
@@ -1918,6 +1958,17 @@ def _cmd_index_build(args: argparse.Namespace) -> int:
         f"索引就绪: index_id={meta.index_id}, snapshot={meta.snapshot_id}, "
         f"chunks={meta.chunk_count}（{tier_text}）, dim={meta.dim}, model={meta.embedding_model}"
     )
+    print(
+        f"增量: 复用 {stats.reused} / 重嵌 {stats.reembedded} / 删除 {stats.removed}"
+        f"（full={stats.full}）"
+    )
+    if meta.ann is not None:
+        reused_note = "（沿用上一版本）" if ann is previous_ann else ""
+        print(f"ANN: {meta.ann.kind}(count={meta.ann.count}){reused_note}")
+    elif want_ann:
+        print("ANN: exact 回落（hnswlib 未安装或构建失败）")
+    else:
+        print("ANN: 已关闭（--no-ann），检索使用精确余弦")
     if not wiki_pages:
         print("提示: 尚未发布 Wiki 版本，索引只含代码与事实块；wiki publish 后重建可补齐")
     if doc_chunks:
@@ -1926,7 +1977,7 @@ def _cmd_index_build(args: argparse.Namespace) -> int:
 
 
 def _load_searcher(
-    repo_id: str, *, app_config: str = "", no_rerank: bool = False
+    repo_id: str, *, app_config: str = "", no_rerank: bool = False, exact: bool = False
 ) -> HybridSearcher:
     from codingwiki.retrieval import FilesystemIndexStore, HybridSearcher
     from codingwiki.retrieval.registry import HASH_PREFIX, create_reranker, embedder_for_name
@@ -1950,6 +2001,7 @@ def _load_searcher(
     threshold = (
         None if meta.embedding_model.startswith(HASH_PREFIX) else config.retrieval.min_vector_score
     )
+    ann = None if exact else store.load_ann_for(meta)
     return HybridSearcher(
         chunks,
         vectors,
@@ -1957,13 +2009,19 @@ def _load_searcher(
         reranker=reranker,
         rerank_pool=config.retrieval.rerank_pool,
         min_vector_score=threshold,
+        ann=ann,
     )
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
     from codingwiki.domain.rag import SearchFilters
 
-    searcher = _load_searcher(args.repo, app_config=args.app_config, no_rerank=args.no_rerank)
+    searcher = _load_searcher(
+        args.repo,
+        app_config=args.app_config,
+        no_rerank=args.no_rerank,
+        exact=getattr(args, "exact", False),
+    )
     filters = SearchFilters(module=args.module, file_prefix=args.file_prefix)
     hits = searcher.search(args.query, top_k=max(args.top_k, 1), filters=filters)
     if not hits:

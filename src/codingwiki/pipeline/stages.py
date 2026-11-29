@@ -379,13 +379,16 @@ def stage_index(ctx: JobContext) -> str:
     """重建检索索引（wiki 块 + 代码/事实块），写入新 index 版本。"""
     from codingwiki.publish import FilesystemPageStore
     from codingwiki.retrieval import Bm25Index, ChunkBuilder, FilesystemIndexStore
+    from codingwiki.retrieval.build import build_vectors, select_ann
     from codingwiki.retrieval.registry import create_embedder
 
     facts = ctx.facts or load_facts_or_raise(ctx.repo.repo_id)
     workdir = wiki_workdir(ctx.repo.repo_id, ctx.config_dir, "")
-    wiki_pages = FilesystemPageStore(ctx.repo.repo_id).load_published_pages()
+    page_store = FilesystemPageStore(ctx.repo.repo_id)
+    wiki_pages = page_store.load_published_pages()
+    structure = page_store.load_published_structure()
 
-    chunks = ChunkBuilder(workdir).build(facts, wiki_pages)
+    chunks = ChunkBuilder(workdir).build(facts, wiki_pages, structure)
     if not chunks:
         raise InputError(f"仓库 {ctx.repo.repo_id} 没有任何可索引的内容")
 
@@ -401,15 +404,30 @@ def stage_index(ctx: JobContext) -> str:
         max_length=settings.max_length,
         dim=0 if is_hash else settings.dimension,
     )
-    texts = [f"{c.title}\n{c.text}" for c in chunks]
-    vocab_size = Bm25Index(texts).vocab_size
-    vectors = embedder.embed(texts)
-
     store = FilesystemIndexStore(ctx.repo.repo_id)
-    meta = store.save(chunks, vectors, embedder.name, embedder.dim, vocab_size)
+    try:
+        previous = store.load()
+    except InputError:
+        previous = None
+    vectors, stats = build_vectors(chunks, embedder, previous=previous)
+
+    texts = [c.embedding_text for c in chunks]
+    vocab_size = Bm25Index(texts).vocab_size
+    previous_ann = None
+    if previous is not None and previous[0].ann is not None and stats.reembedded == 0:
+        previous_ann = store.load_ann_for(previous[0])
+    ann = select_ann(
+        chunks,
+        vectors,
+        dim=embedder.dim,
+        stats=stats,
+        previous=previous,
+        previous_ann=previous_ann,
+    )
+    meta = store.save(chunks, vectors, embedder.name, embedder.dim, vocab_size, ann=ann)
     return (
         f"index={meta.index_id} snapshot={meta.snapshot_id} chunks={meta.chunk_count} "
-        f"model={meta.embedding_model}"
+        f"model={meta.embedding_model} reused={stats.reused} reembedded={stats.reembedded}"
     )
 
 
