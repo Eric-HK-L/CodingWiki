@@ -1,20 +1,35 @@
-"""页面校验器（计划文档 9.6.3、9.8；架构文档 v0.4 13.3）。
+"""页面校验器（计划文档 9.6.3、9.8；架构文档 v0.4 13.3；优化架构 v1.1 §17.8）。
 
 不调用大模型，只做确定性检查。规则分五组：
 格式 / 结构 / 证据 / 语义 / 内容。任一 error 即 failed。
 证据匹配用空白规范化精确匹配（4.5.2：行号只作提示，片段才是依据）。
+
+S39：人工干预保护四条规则（protection_mode_legal / human_section_preserved /
+human_evidence_stale / code_block_location）；机器内容规则只作用于机器章节，
+人工章节不参与。没有人工章节的页面，校验行为与此前逐条相同。
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from codingwiki.domain.facts import RepoFacts
 from codingwiki.domain.front_matter import parse_front_matter
+from codingwiki.domain.sections import (
+    STALE_MARKER,
+    Section,
+    human_hash,
+    join_sections,
+    normalize_title,
+    split_sections,
+)
 from codingwiki.domain.wiki import (
     PageMeta,
+    PageProtection,
     PageResult,
     PageType,
     TaskMeta,
@@ -24,6 +39,9 @@ from codingwiki.domain.wiki import (
 from codingwiki.errors import InputError
 
 VERIFIER_VERSION = "verify-v1"
+
+# S39：这些规则对存量草稿只告警；管线在生成期把它们提升为 error（§17.8）
+STRICT_AT_GENERATION = frozenset({"code_block_location"})
 
 _FUZZY_WORDS = ("大概", "应该是", "也许", "据说")
 _PLACEHOLDER_PHRASES = (
@@ -109,6 +127,10 @@ _REQUIRED_SECTIONS: dict[PageType, tuple[tuple[str, ...], ...]] = {
     PageType.GLOSSARY: (("术语",), ("出处",)),
 }
 _HEADING = re.compile(r"^##\s+(.+)$", re.MULTILINE)
+_SOURCES_NORM = normalize_title("出处")
+# 源码定位：`路径/文件.扩展名:行号`（行号前可带 L）；排除 URL 里的 主机:端口
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_LOCATION = re.compile(r"(?<![\w/.:-])(?:[\w.-]+/)*[\w.-]+\.[A-Za-z0-9]{1,8}:L?\d+")
 
 
 class PageVerifier:
@@ -132,18 +154,26 @@ class PageVerifier:
 
         result = self._parse_result(result_text, issues)
         page_meta, body = self._parse_page(page_text, issues)
+        protection = page_meta.protection if page_meta is not None else None
+        layout = _Layout.build(body, protection)
 
         if result is not None:
             issues += self._check_result_consistency(result, meta)
-            issues += self._check_evidence_closure(page_text, result, meta)
+            issues += self._check_evidence_closure(page_text, result, meta, layout.stale_refs)
             issues += self._check_evidence_against_snapshot(result)
             issues += self._check_symbols_exist(result)
         if page_meta is not None:
             issues += self._check_meta_consistency(page_meta, meta)
+            if layout.sections:
+                known = {e.id for e in result.evidence} if result is not None else set()
+                issues += self._check_protection(protection, layout, known)
         if body is not None:
-            issues += self._check_content(body)
-            if meta.quality_profile == "readable":
-                issues += self._check_readable_quality(body, meta)
+            issues += self._check_content(body, machine=layout.machine_body)
+            if meta.quality_profile == "readable" and layout.has_machine:
+                issues += self._check_readable_quality(
+                    layout.machine_body, meta, headings=layout.headings
+                )
+            issues += self._check_code_location(body)
         return self._report(meta.page_id, issues, page_text, result_text)
 
     # ---------------------------------------------------------------- 格式与结构
@@ -171,6 +201,19 @@ class PageVerifier:
         try:
             meta_obj, body = parse_front_matter(page_text)
         except InputError as exc:
+            if "protection" in str(exc):
+                # S39：protection 块自身不满足 §17.1 不变量，按保护规则报错
+                issues.append(
+                    VerifyIssue(
+                        rule="protection_mode_legal",
+                        message=str(exc),
+                        suggestion=(
+                            "generated 的 human_sections 必须为空；supplemented 必须列出"
+                            "人工章节；rewritten 的 human_sections 为空且带 human_sha256"
+                        ),
+                    )
+                )
+                return None, None
             issues.append(
                 VerifyIssue(
                     rule="front_matter_invalid",
@@ -239,13 +282,20 @@ class PageVerifier:
     # ---------------------------------------------------------------- 证据
 
     def _check_evidence_closure(
-        self, page_text: str, result: PageResult, meta: TaskMeta
+        self,
+        page_text: str,
+        result: PageResult,
+        meta: TaskMeta,
+        stale_refs: frozenset[str] = frozenset(),
     ) -> list[VerifyIssue]:
         issues: list[VerifyIssue] = []
         result_ids = {e.id for e in result.evidence}
 
-        # 页面 [En] ⊆ result.evidence
+        # 页面 [En] ⊆ result.evidence（带 stale-section 标记的人工章节除外，由
+        # _check_protection 降级为 human_evidence_stale 告警）
         for ref in sorted(set(_EVIDENCE_REF.findall(page_text))):
+            if ref in stale_refs:
+                continue
             if ref not in result_ids:
                 issues.append(
                     VerifyIssue(
@@ -341,13 +391,142 @@ class PageVerifier:
                 )
         return issues
 
+    # ---------------------------------------------------------------- 人工保护（S39）
+
+    def _check_protection(
+        self, protection: PageProtection | None, layout: _Layout, known_refs: set[str]
+    ) -> list[VerifyIssue]:
+        """§17.1 不变量 + 人工段逐字存在（规范化哈希）+ 失效引用降级为告警。"""
+        issues: list[VerifyIssue] = []
+        if protection is None or protection.mode == "generated":
+            # 声明了人工章节之外，正文里不允许出现系统标记
+            stray = [s.title or "（前言）" for s in layout.sections if s.marker]
+            if stray:
+                issues.append(
+                    VerifyIssue(
+                        rule="protection_mode_legal",
+                        message=f"页面未声明人工章节，却有章节带了系统标记：{'、'.join(stray)}",
+                        suggestion="删除正文里的 codingwiki:stale-section / unmerged 注释",
+                    )
+                )
+            return issues
+        if protection.mode == "rewritten":
+            digest = human_hash(s.text for s in layout.sections if s.title_norm != _SOURCES_NORM)
+            if digest != protection.human_sha256:
+                issues.append(
+                    VerifyIssue(
+                        rule="human_section_preserved",
+                        message="rewritten 页正文与人工接管时不一致（规范化哈希不同）",
+                        suggestion="整页正文由人工维护；需要改动请用 wiki edit --mode rewrite",
+                    )
+                )
+        else:
+            listed = {normalize_title(title): title for title in protection.human_sections}
+            missing = [title for norm, title in listed.items() if norm not in layout.by_title]
+            if missing:
+                issues.append(
+                    VerifyIssue(
+                        rule="protection_mode_legal",
+                        message=f"protection 列出的人工章节在正文中不存在：{'、'.join(missing)}",
+                        suggestion="补回该章节，或从 protection.human_sections 中移除",
+                    )
+                )
+            stray = [
+                s.title or "（前言）"
+                for s in layout.sections
+                if s.marker and s.title_norm not in listed
+            ]
+            if stray:
+                # 失效 / 未合并标记只允许出现在人工章节上，否则机器章节可借它绕过出处闭合
+                issues.append(
+                    VerifyIssue(
+                        rule="protection_mode_legal",
+                        message=f"机器章节带了人工章节专用的系统标记：{'、'.join(stray)}",
+                        suggestion="删除这些章节前的 codingwiki:stale-section / unmerged 注释",
+                    )
+                )
+            digest = human_hash(
+                s.text for s in layout.sections if s.title and s.title_norm in listed
+            )
+            if digest != protection.human_sha256:
+                issues.append(
+                    VerifyIssue(
+                        rule="human_section_preserved",
+                        message="人工章节与登记时不一致（规范化哈希不同）",
+                        suggestion="人工章节只能经 wiki edit / wiki sync-back 修改",
+                    )
+                )
+        for ref in sorted(layout.stale_refs - known_refs):
+            issues.append(
+                VerifyIssue(
+                    rule="human_evidence_stale",
+                    message=f"人工章节保留了已失效的证据引用 [{ref}]",
+                    severity="warning",
+                    evidence_id=ref,
+                    suggestion="核对后用 wiki edit 改写该段；原文保留到人工确认",
+                )
+            )
+        return issues
+
+    def _check_code_location(self, body: str) -> list[VerifyIssue]:
+        """非 mermaid 代码围栏块必须带 `路径:行号` 定位（§15.4 规则③）。
+
+        定位可写在围栏信息串，或围栏前两个非空行内。存量草稿只告警；
+        管线在生成期把本规则提升为 error。
+        """
+        issues: list[VerifyIssue] = []
+        lines = body.splitlines()
+        index = 0
+        while index < len(lines):
+            fence = _FENCE.match(lines[index])
+            if fence is None:
+                index += 1
+                continue
+            marker, info = fence.group(1), fence.group(2)
+            closing = re.compile(
+                r"^ {0,3}" + re.escape(marker[0]) + "{" + str(len(marker)) + r",}[ \t]*$"
+            )
+            end = index + 1
+            while end < len(lines) and not closing.match(lines[end]):
+                end += 1
+            if not info.strip().startswith("mermaid"):
+                context = info
+                taken = 0
+                cursor = index - 1
+                while cursor >= 0 and taken < 2:
+                    candidate = lines[cursor].strip()
+                    if not candidate:
+                        cursor -= 1
+                        continue
+                    if _FENCE.match(lines[cursor]):
+                        break  # 上一个代码块内部，不算定位行
+                    context += "\n" + candidate
+                    taken += 1
+                    cursor -= 1
+                if not _LOCATION.search(context):
+                    issues.append(
+                        VerifyIssue(
+                            rule="code_block_location",
+                            message=f"第 {index + 1} 行的代码块缺少 路径:行号 定位",
+                            severity="warning",
+                            suggestion="在围栏前一行或围栏信息串写明来源，如 `src/app/main.py:12`",
+                        )
+                    )
+            index = end + 1
+        return issues
+
     # ---------------------------------------------------------------- 内容
 
-    def _check_readable_quality(self, body: str, meta: TaskMeta) -> list[VerifyIssue]:
-        """人可读页面的质量门（架构文档 v0.7 §17.3）：结构、字数、密度、占位语。"""
+    def _check_readable_quality(
+        self, body: str, meta: TaskMeta, headings: Sequence[str] | None = None
+    ) -> list[VerifyIssue]:
+        """人可读页面的质量门（架构文档 v0.7 §17.3）：结构、字数、密度、占位语。
+
+        只作用于机器章节；必需段按整页标题判断（人工版本替换机器章节同样满足结构）。
+        """
         issues: list[VerifyIssue] = []
         plain = _strip_code_and_evidence(body)
-        headings = _HEADING.findall(body)
+        headings = _HEADING.findall(body) if headings is None else headings
         for alternatives in _REQUIRED_SECTIONS.get(meta.page_type, ()):
             if not any(word in heading for heading in headings for word in alternatives):
                 issues.append(
@@ -402,9 +581,11 @@ class PageVerifier:
                 )
         return issues
 
-    def _check_content(self, body: str) -> list[VerifyIssue]:
+    def _check_content(self, body: str, machine: str | None = None) -> list[VerifyIssue]:
+        """模糊词 / 字数只看机器章节（machine 为空串表示整页人工，跳过）；链接看整页。"""
         issues: list[VerifyIssue] = []
-        plain = _strip_code_and_evidence(body)
+        machine = body if machine is None else machine
+        plain = _strip_code_and_evidence(machine)
         for word in _FUZZY_WORDS:
             if word in plain:
                 issues.append(
@@ -424,6 +605,8 @@ class PageVerifier:
                         suggestion="修正链接或先移除",
                     )
                 )
+        if not machine.strip():
+            return issues
         length = len(plain)
         if length < _BODY_MIN_CHARS or length > _BODY_MAX_CHARS:
             issues.append(
@@ -465,6 +648,53 @@ class PageVerifier:
         )
 
 
+@dataclass(frozen=True)
+class _Layout:
+    """正文按人工 / 机器章节的划分（S39）。
+
+    machine_body：移除人工章节后的机器视图，没有人工章节时与正文逐字相同；
+    stale_refs：带 stale-section 标记的章节内的证据引用。
+    """
+
+    sections: tuple[Section, ...]
+    machine_body: str
+    headings: tuple[str, ...]
+    stale_refs: frozenset[str]
+    by_title: dict[str, Section]
+    has_machine: bool  # 是否存在机器内容（整页人工接管后为 False）
+
+    @classmethod
+    def build(cls, body: str | None, protection: PageProtection | None = None) -> _Layout:
+        if body is None:
+            return cls((), "", (), frozenset(), {}, False)
+        sections = tuple(split_sections(body))
+        human: set[str] = set()
+        if protection is not None and protection.mode == "rewritten":
+            human = {s.title_norm for s in sections if s.title_norm != _SOURCES_NORM}
+        elif protection is not None and protection.mode == "supplemented":
+            human = {normalize_title(title) for title in protection.human_sections}
+        machine = body
+        if human:
+            # 机器内容 = 既非人工、也非「出处」的章节；rewritten 页机器内容为空
+            machine = join_sections(
+                [s for s in sections if s.title_norm not in human and s.title_norm != _SOURCES_NORM]
+            )
+        stale = frozenset(
+            ref
+            for section in sections
+            if section.marker == STALE_MARKER
+            for ref in _EVIDENCE_REF.findall(section.text)
+        )
+        return cls(
+            sections=sections,
+            machine_body=machine,
+            headings=tuple(m.group(1) for m in _HEADING.finditer(body)),
+            stale_refs=stale,
+            by_title={s.title_norm: s for s in sections if s.title},
+            has_machine=bool(machine.strip()),
+        )
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -480,4 +710,4 @@ def _strip_code_and_evidence(body: str) -> str:
     return text
 
 
-__all__ = ["VERIFIER_VERSION", "PageVerifier"]
+__all__ = ["STRICT_AT_GENERATION", "VERIFIER_VERSION", "PageVerifier"]

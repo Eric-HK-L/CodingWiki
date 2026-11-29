@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Callable
 
 from codingwiki.domain.facts import CallFact, EntryFact, FileFacts, RepoFacts
 from codingwiki.domain.module_map import ModuleMap
@@ -24,6 +25,12 @@ from codingwiki.domain.wiki import (
     PageType,
 )
 from codingwiki.generate.cluster import build_module_map
+from codingwiki.generate.incremental import (
+    GRADE_LOW,
+    GRADE_MEDIUM,
+    changed_files,
+    grade_change,
+)
 from codingwiki.generate.modules import (
     is_header,
     is_public_symbol,
@@ -94,7 +101,12 @@ class CoveragePlanner:
         facts: RepoFacts,
         existing_deps: dict[str, PageDeps] | None = None,
         module_map: ModuleMap | None = None,
+        old_facts_loader: Callable[[str], RepoFacts | None] | None = None,
     ) -> CoveragePlan:
+        """old_facts_loader（S39）：旧快照事实加载器（revision → RepoFacts）。
+
+        提供时启用二级判定（变更分级）；不提供时变更页一律按 high 重生成，行为同 S38。
+        """
         if not facts.files:
             return CoveragePlan(
                 repo_id=facts.repo_id,
@@ -112,7 +124,7 @@ class CoveragePlanner:
         tasks += self._concept_tasks(facts)
         tasks += self._misc_tasks(facts)
 
-        tasks = self._mark_reuse(tasks, facts, existing_deps or {})
+        tasks = self._mark_reuse(tasks, facts, existing_deps or {}, old_facts_loader)
 
         skipped: list[str] = []
         if self._max_tasks > 0:
@@ -433,7 +445,13 @@ class CoveragePlanner:
         tasks: list[PageTask],
         facts: RepoFacts,
         existing_deps: dict[str, PageDeps],
+        old_facts_loader: Callable[[str], RepoFacts | None] | None = None,
     ) -> list[PageTask]:
+        """增量复用判定（S17 一级 + S39 二级，优化架构 §17.6）。
+
+        一级：依赖未变且已登记当前作用域 → 复用；
+        二级：有变更 → 变更分级；low 复用（管线做快照刷新），medium / high 重生成。
+        """
         if not existing_deps:
             return tasks
         blob_by_path = facts.blob_by_path
@@ -443,17 +461,33 @@ class CoveragePlanner:
             if deps is None:
                 marked.append(task)
                 continue
+            registered = set(scope_files(task, facts)) <= set(deps.files)
             # S17 §15.3：复用还要求旧 deps 已登记当前作用域，否则无法补上 C1 覆盖
-            expected = set(scope_files(task, facts))
             unchanged = (
                 bool(deps.files)
-                and expected <= set(deps.files)
+                and registered
                 and all(blob_by_path.get(path) == sha for path, sha in deps.files.items())
             )
             if unchanged:
-                marked.append(task.model_copy(update={"reuse": True}))
+                marked.append(task.model_copy(update={"reuse": True, "change_grade": ""}))
+                continue
+            delta = changed_files(deps, facts)
+            scope_new = bool(set(scope_files(task, facts)) - set(deps.files))
+            if not delta and not scope_new:
+                marked.append(task)  # 无依赖记录可依据：全新生成
+                continue
+            old_facts = (
+                old_facts_loader(deps.snapshot_id.split("@", 1)[-1])
+                if old_facts_loader is not None
+                else None
+            )
+            grade = grade_change(deps, delta, old_facts, facts)
+            if scope_new and grade == GRADE_LOW:
+                grade = GRADE_MEDIUM  # 作用域内新文件：页面需重生成以登记覆盖
+            if grade == GRADE_LOW:
+                marked.append(task.model_copy(update={"reuse": True, "change_grade": grade}))
             else:
-                marked.append(task)
+                marked.append(task.model_copy(update={"change_grade": grade}))
         return marked
 
 

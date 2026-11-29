@@ -47,3 +47,4 @@ configs/*.local.yml
 *.secret.yaml
 *.secret.json
 .env.*
+.workbuddy/

@@ -47,18 +47,18 @@ from codingwiki.generate.modules import (
 from codingwiki.generate.plan import concept_groups, name_tokens
 
 PROMPT_VERSIONS: dict[PageType, str] = {
-    PageType.HOME: "home_page@2",
-    PageType.OVERVIEW: "overview_page@2",
-    PageType.ARCHITECTURE: "architecture_page@1",
-    PageType.MODULE: "module_page@2",
-    PageType.INTERFACE: "interface_page@2",
-    PageType.FLOW: "flow_page@2",
-    PageType.FLOW_DETAIL: "flow_detail_page@1",
-    PageType.CONCEPT: "concept_page@1",
-    PageType.CONFIG: "config_page@2",
-    PageType.BUILD: "build_page@2",
-    PageType.TEST: "test_page@2",
-    PageType.GLOSSARY: "glossary_page@1",
+    PageType.HOME: "home_page@3",
+    PageType.OVERVIEW: "overview_page@3",
+    PageType.ARCHITECTURE: "architecture_page@2",
+    PageType.MODULE: "module_page@3",
+    PageType.INTERFACE: "interface_page@3",
+    PageType.FLOW: "flow_page@3",
+    PageType.FLOW_DETAIL: "flow_detail_page@2",
+    PageType.CONCEPT: "concept_page@2",
+    PageType.CONFIG: "config_page@3",
+    PageType.BUILD: "build_page@3",
+    PageType.TEST: "test_page@3",
+    PageType.GLOSSARY: "glossary_page@2",
 }
 
 _SYMBOL_SNIPPET_LINES = 40
@@ -462,6 +462,16 @@ class TaskPackageBuilder:
             if len(evidence) >= _MAX_TOTAL_EVIDENCE:
                 break
         return evidence
+
+    def read_text(self, path: str) -> str | None:
+        """工作树内文件全文（S39 证据重绑定用）；越出工作树或不可读返回 None。"""
+        file_path = (self._workdir / path).resolve()
+        if not str(file_path).startswith(str(self._workdir)):
+            return None
+        try:
+            return file_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
 
     def _read_lines(self, path: str, line: int, count: int) -> str:
         file_path = (self._workdir / path).resolve()
@@ -916,6 +926,8 @@ def _task_md(task: PageTask, meta: TaskMeta, previous_errors: list[VerifyIssue] 
         "- 一句话职责必须写具体职责，不要写「包含 N 个符号」。",
         "- 禁止占位语：详细语义需人工评审 / 以签名为准 / 详见代码 / 大概 / 可能 / 相关处理。",
         "- 不要写 front matter；不要抄写出处段（系统会补全）。",
+        "- 页内源码片段（非 mermaid 代码围栏）必须在围栏前一行或围栏信息串注明"
+        " `路径:行号`，例如围栏写成 ```python src/a/b.py:12；没有定位的代码块不合格。",
         "",
         "## 任务包资料",
         "- context/facts.json：页面相关的事实子集（符号/调用/配置/测试/术语）。",

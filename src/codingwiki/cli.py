@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -171,6 +172,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     stale_parser.add_argument("--repo", required=True, help="仓库 ID")
     stale_parser.set_defaults(handler=_cmd_wiki_stale)
+
+    edit_parser = wiki_subcommands.add_parser(
+        "edit", help="人工编辑草稿页：追加 / 替换人工章节，或整页接管（S39）"
+    )
+    edit_parser.add_argument("--repo", required=True, help="仓库 ID")
+    edit_parser.add_argument("--page", required=True, help="页面 ID，如 module/src/core")
+    edit_parser.add_argument(
+        "--mode",
+        choices=["supplement", "rewrite"],
+        required=True,
+        help="supplement=单章节；rewrite=整页",
+    )
+    edit_parser.add_argument("--section", default="", help="supplement 的章节标题；rewrite 不需要")
+    edit_parser.add_argument(
+        "--file", required=True, help="人工内容文件：章节正文（supplement）或整页正文（rewrite）"
+    )
+    edit_parser.add_argument("--config-dir", default="configs/repos", help="仓库配置目录")
+    edit_parser.add_argument("--workdir", default="", help="覆盖工作树路径")
+    edit_parser.set_defaults(handler=_cmd_wiki_edit)
+
+    sync_back_parser = wiki_subcommands.add_parser(
+        "sync-back", help="把导出 Repo Wiki 的外部改动吸收为人工章节（S39）"
+    )
+    sync_back_parser.add_argument("--repo", required=True, help="仓库 ID")
+    sync_back_parser.add_argument(
+        "--from", dest="from_dir", required=True, help="外部编辑过的导出目录（wiki export 的输出）"
+    )
+    sync_back_parser.add_argument(
+        "--version", default="", help="作为基线的版本 ID；缺省取差异章节最少的历史版本"
+    )
+    sync_back_parser.add_argument("--config-dir", default="configs/repos", help="仓库配置目录")
+    sync_back_parser.add_argument("--workdir", default="", help="覆盖工作树路径")
+    sync_back_parser.set_defaults(handler=_cmd_wiki_sync_back)
 
     rollback_parser = wiki_subcommands.add_parser("rollback", help="把 current 指针切回历史版本")
     rollback_parser.add_argument("--repo", required=True, help="仓库 ID")
@@ -657,12 +691,15 @@ def _fmt_rate(value: float | None) -> str:
 def _cmd_wiki_plan(args: argparse.Namespace) -> int:
     from codingwiki.generate import CoveragePlanner
     from codingwiki.generate.cluster import ensure_module_map
+    from codingwiki.generate.incremental import facts_loader
     from codingwiki.publish import FilesystemPageStore
 
     facts = load_facts_or_raise(args.repo)
     store = FilesystemPageStore(args.repo)
     module_map = ensure_module_map(facts, store.root)
-    plan = CoveragePlanner(max_tasks=args.max_tasks).plan(facts, store.load_deps(), module_map)
+    plan = CoveragePlanner(max_tasks=args.max_tasks).plan(
+        facts, store.load_deps(), module_map, old_facts_loader=facts_loader(args.repo)
+    )
 
     plans_dir = (
         Path(os.environ.get("CODINGWIKI_HOME", ".codingwiki")).resolve()
@@ -680,6 +717,12 @@ def _cmd_wiki_plan(args: argparse.Namespace) -> int:
         f"覆盖计划: repo={plan.repo_id}, snapshot={plan.snapshot_id}, "
         f"tasks={len(plan.tasks)}（新生成 {fresh}，复用 {reused}），跳过 {len(plan.skipped)}"
     )
+    grades = Counter(t.change_grade or "重生成" for t in plan.tasks if not t.reuse)
+    low = sum(1 for t in plan.tasks if t.reuse and t.change_grade == "low")
+    print(
+        f"去向: 复用（快照刷新，低分级变更）{low}；"
+        + "，".join(f"{grade} {count}" for grade, count in sorted(grades.items()))
+    )
     print(f"落盘: {path}")
     return int(ExitCode.OK)
 
@@ -695,9 +738,12 @@ def _cmd_wiki_generate(args: argparse.Namespace) -> int:
     store = FilesystemPageStore(args.repo)
     backend, backend_name, model_name = resolve_wiki_backend(args.backend, args.app_config)
     from codingwiki.generate.cluster import ensure_module_map
+    from codingwiki.generate.incremental import facts_loader
 
     module_map = ensure_module_map(facts, store.root)
-    plan = CoveragePlanner(max_tasks=args.max_tasks).plan(facts, store.load_deps(), module_map)
+    plan = CoveragePlanner(max_tasks=args.max_tasks).plan(
+        facts, store.load_deps(), module_map, old_facts_loader=facts_loader(args.repo)
+    )
 
     # S17 §15.5：全量计划时清理不在计划内的旧页（接口页按目录聚合后 ID 会迁移）
     if args.max_tasks == 0:
@@ -732,6 +778,85 @@ def _cmd_wiki_generate(args: argparse.Namespace) -> int:
     if failed:
         print("失败页面: " + ", ".join(o.task.page_id for o in failed[:10]))
         return int(ExitCode.RETRYABLE)
+    return int(ExitCode.OK)
+
+
+def _cmd_wiki_edit(args: argparse.Namespace) -> int:
+    from codingwiki.publish import FilesystemPageStore
+    from codingwiki.publish.edit import MODE_SUPPLEMENT, apply_edit
+    from codingwiki.verify import PageVerifier
+
+    facts = load_facts_or_raise(args.repo)
+    workdir = wiki_workdir(args.repo, args.config_dir, args.workdir)
+    file = Path(args.file)
+    if not file.is_file():
+        raise InputError(f"内容文件不存在: {file}")
+    if args.mode == MODE_SUPPLEMENT and not args.section.strip():
+        raise InputError('--mode supplement 必须提供 --section "<章节标题>"')
+    store = FilesystemPageStore(args.repo)
+    verifier = PageVerifier(facts, workdir, known_pages=set(store.list_drafts()))
+    result = apply_edit(
+        store,
+        verifier,
+        args.page,
+        mode=args.mode,
+        body_md=file.read_text(encoding="utf-8"),
+        section=args.section,
+    )
+    warnings = [i for i in result.report.issues if i.severity == "warning"]
+    if args.mode == MODE_SUPPLEMENT:
+        print(f"已写入人工章节「{args.section.strip()}」: {args.page}")
+        print(f"人工章节清单: {', '.join(result.human_sections)}")
+    else:
+        print(f"页面 {args.page} 已整页人工接管（后续重生成不再调用模型）")
+    for issue in warnings:
+        print(f"提示 [{issue.rule}] {issue.message}")
+    return int(ExitCode.OK)
+
+
+def _cmd_wiki_sync_back(args: argparse.Namespace) -> int:
+    from codingwiki.publish import FilesystemPageStore
+    from codingwiki.publish.edit import apply_sync_back
+    from codingwiki.verify import PageVerifier
+
+    facts = load_facts_or_raise(args.repo)
+    workdir = wiki_workdir(args.repo, args.config_dir, args.workdir)
+    store = FilesystemPageStore(args.repo)
+
+    def verifier_factory(known: set[str]) -> PageVerifier:
+        return PageVerifier(facts, workdir, known_pages=known)
+
+    results = apply_sync_back(
+        store, verifier_factory, Path(args.from_dir).resolve(), version=args.version
+    )
+    changed = [item for item in results if item.sync.changed]
+    rejected = [
+        item for item in changed if item.report is not None and item.report.status != "passed"
+    ]
+    print(
+        f"sync-back 完成: 基线版本 {results[0].version if results else '-'}，扫描 {len(results)} 页"
+    )
+    for item in changed:
+        state = "已写盘" if item.report is not None and item.report.status == "passed" else "未写盘"
+        print(
+            f"- {item.page_id}: 吸收 {', '.join(item.sync.absorbed)}"
+            + (f"（删除未回流: {', '.join(item.sync.deleted)}）" if item.sync.deleted else "")
+            + f"（{state}）"
+        )
+        if item.report is not None:
+            for issue in item.report.issues:
+                if issue.severity == "warning":
+                    print(f"  提示 [{issue.rule}] {issue.message}")
+    if not changed:
+        print("没有发现相对基线有改动的人工章节")
+    if rejected:
+        for item in rejected:
+            assert item.report is not None
+            errors = "; ".join(
+                f"[{i.rule}] {i.message}" for i in item.report.issues if i.severity == "error"
+            )
+            print(f"校验未通过（未写盘）: {item.page_id}: {errors}")
+        return int(ExitCode.INPUT)
     return int(ExitCode.OK)
 
 

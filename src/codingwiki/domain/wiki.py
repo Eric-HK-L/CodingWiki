@@ -66,6 +66,36 @@ class PageStatus(StrEnum):
     FAILED = "failed"
 
 
+ProtectionMode = Literal["generated", "supplemented", "rewritten"]
+ChangeGrade = Literal["", "low", "medium", "high"]
+
+
+class PageProtection(_WikiModel):
+    """人工干预保护声明（优化架构 v1.1 §3.2 / §17.1）。
+
+    mode=generated 时 human_sections 必须为空；supplemented 表示若干二级章节由人工维护；
+    rewritten 表示整页人工接管。human_sha256 是人工段的规范化哈希（证据编号掩码），
+    重生成后由 human_section_preserved 逐字复核。
+    """
+
+    mode: ProtectionMode = "generated"
+    human_sections: list[str] = Field(default_factory=list)  # 人工维护章节标题清单
+    human_sha256: str = ""
+
+    @model_validator(mode="after")
+    def _mode_consistent(self) -> PageProtection:
+        if self.mode == "supplemented" and not self.human_sections:
+            raise ValueError("protection.mode=supplemented 必须列出人工章节（human_sections）")
+        if self.mode != "supplemented" and self.human_sections:
+            raise ValueError(
+                f"protection.mode={self.mode!r} 的 human_sections 必须为空"
+                "（generated 无人工章节；rewritten 整页人工接管，不按章节列）"
+            )
+        if self.mode == "rewritten" and not self.human_sha256:
+            raise ValueError("protection.mode=rewritten 必须带 human_sha256")
+        return self
+
+
 class PageMeta(_WikiModel):
     """front matter。页面 ID 稳定，不随标题变化。"""
 
@@ -83,6 +113,7 @@ class PageMeta(_WikiModel):
     reviewed_by: str = ""
     tags: list[str] = Field(default_factory=list)
     format_version: int = Field(default=1, ge=1)
+    protection: PageProtection | None = None  # S39：None ≡ generated（存量页面兼容）
 
 
 class Claim(_WikiModel):
@@ -155,6 +186,7 @@ class PageTask(_WikiModel):
     coverage_level: CoverageLevel = CoverageLevel.C2
     priority: int = Field(default=0, ge=0)  # 越小越优先
     reuse: bool = False  # 增量：依赖未变化，直接复用旧页面
+    change_grade: ChangeGrade = ""  # S39：二级判定产物（low 复用 / medium 段级 / high 整页）
 
 
 class CoveragePlan(_WikiModel):
@@ -178,6 +210,8 @@ class PageDeps(_WikiModel):
     prompt_version: str = ""
     backend: str = ""
     model: str = ""
+    # S39：正文实际引用的 E 编号对应的 "path:line" 或 "path:line::symbol"（§17.1）
+    evidence_refs: list[str] = Field(default_factory=list)
 
 
 class VerifyIssue(_WikiModel):
@@ -316,6 +350,7 @@ class VersionIndex(_WikiModel):
 
 
 __all__ = [
+    "ChangeGrade",
     "Claim",
     "CoverageLevel",
     "CoveragePlan",
@@ -325,6 +360,7 @@ __all__ = [
     "Page",
     "PageDeps",
     "PageMeta",
+    "PageProtection",
     "PageResult",
     "PageStatus",
     "PageTask",
