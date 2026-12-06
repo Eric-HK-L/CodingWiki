@@ -16,6 +16,7 @@ from codingwiki.retrieval.chunking import ChunkBuilder
 from codingwiki.retrieval.embed import EmbeddingBackend, HashEmbedding, cosine
 from codingwiki.retrieval.embed_bge import BgeM3Embedding
 from codingwiki.retrieval.index import FilesystemIndexStore
+from codingwiki.retrieval.query import QueryUnderstanding, SymbolDirectory
 from codingwiki.retrieval.registry import create_embedder, create_reranker, embedder_for_name
 from codingwiki.retrieval.rerank import BgeReranker, RerankerBackend
 from codingwiki.retrieval.search import HybridSearcher
@@ -35,7 +36,9 @@ __all__ = [
     "HashEmbedding",
     "HnswIndex",
     "HybridSearcher",
+    "QueryUnderstanding",
     "RerankerBackend",
+    "SymbolDirectory",
     "ann_available",
     "build_ann",
     "build_vectors",

@@ -86,6 +86,15 @@ class EvalReport(_WikiModel):
     answerable_total: int = Field(default=0, ge=0)
     refusal_accuracy: float | None = None  # (refusal_correct + 无误拒可答题) / 总题数
     citation_valid_rate: float | None = None
+    # S42：拒答策略与 legacy 对照（主字段始终是本次运行的策略）
+    refusal_mode: str = "legacy"
+    refusal_correct_legacy: int = Field(default=0, ge=0)
+    false_refusal_legacy: int = Field(default=0, ge=0)
+    refusal_accuracy_legacy: float | None = None
+    # S42：标识符题 Top1 是否命中符号直达块
+    identifier_total: int = Field(default=0, ge=0)
+    identifier_top1: int = Field(default=0, ge=0)
+    symbol_top1_rate: float | None = None
     per_question: list[QuestionResult] = Field(default_factory=list)
 
     @property

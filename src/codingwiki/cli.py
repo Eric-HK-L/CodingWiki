@@ -12,7 +12,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from codingwiki.domain.coding import CodedTask, StageReport
@@ -268,6 +268,13 @@ def build_parser() -> argparse.ArgumentParser:
     search_parser.add_argument(
         "--exact", action="store_true", help="强制暴力余弦，跳过 ANN（S41 对照用）"
     )
+    search_parser.add_argument("--expand", action="store_true", help="启用多查询扩展（L3，默认关）")
+    search_parser.add_argument(
+        "--refusal",
+        choices=["legacy", "v2"],
+        default=None,
+        help="拒答策略覆盖（缺省用配置 retrieval.refusal.mode）",
+    )
     search_parser.set_defaults(handler=_cmd_search)
 
     ask_parser = subcommands.add_parser("ask", help="带来源出处的问答（S5）")
@@ -276,6 +283,13 @@ def build_parser() -> argparse.ArgumentParser:
     ask_parser.add_argument("--top-k", type=int, default=8, help="检索资料条数")
     ask_parser.add_argument("--app-config", default="", help="主配置路径（模型/重排参数来源）")
     ask_parser.add_argument("--no-rerank", action="store_true", help="关闭 cross-encoder 重排")
+    ask_parser.add_argument("--expand", action="store_true", help="启用多查询扩展（L3，默认关）")
+    ask_parser.add_argument(
+        "--refusal",
+        choices=["legacy", "v2"],
+        default=None,
+        help="拒答策略覆盖（缺省用配置 retrieval.refusal.mode）",
+    )
     ask_parser.set_defaults(handler=_cmd_ask)
 
     eval_parser = subcommands.add_parser(
@@ -286,6 +300,12 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--top-k", type=int, default=10, help="检索深度 k")
     eval_parser.add_argument("--app-config", default="", help="主配置路径（模型/重排参数来源）")
     eval_parser.add_argument("--no-rerank", action="store_true", help="关闭 cross-encoder 重排")
+    eval_parser.add_argument(
+        "--refusal",
+        choices=["legacy", "v2"],
+        default=None,
+        help="拒答策略覆盖（缺省用配置；报告同时输出两版对比）",
+    )
     eval_parser.set_defaults(handler=_cmd_eval)
 
     run_parser = subcommands.add_parser(
@@ -1977,8 +1997,14 @@ def _cmd_index_build(args: argparse.Namespace) -> int:
 
 
 def _load_searcher(
-    repo_id: str, *, app_config: str = "", no_rerank: bool = False, exact: bool = False
+    repo_id: str,
+    *,
+    app_config: str = "",
+    no_rerank: bool = False,
+    exact: bool = False,
+    refusal_mode: Literal["legacy", "v2"] | None = None,
 ) -> HybridSearcher:
+    from codingwiki.domain.rag import RefusalPolicy
     from codingwiki.retrieval import FilesystemIndexStore, HybridSearcher
     from codingwiki.retrieval.registry import HASH_PREFIX, create_reranker, embedder_for_name
 
@@ -2002,6 +2028,7 @@ def _load_searcher(
         None if meta.embedding_model.startswith(HASH_PREFIX) else config.retrieval.min_vector_score
     )
     ann = None if exact else store.load_ann_for(meta)
+    policy = RefusalPolicy(mode=refusal_mode or config.retrieval.refusal.mode)
     return HybridSearcher(
         chunks,
         vectors,
@@ -2010,6 +2037,8 @@ def _load_searcher(
         rerank_pool=config.retrieval.rerank_pool,
         min_vector_score=threshold,
         ann=ann,
+        refusal_policy=policy,
+        rerank_min_score=config.retrieval.refusal.rerank_min_score,
     )
 
 
@@ -2021,15 +2050,25 @@ def _cmd_search(args: argparse.Namespace) -> int:
         app_config=args.app_config,
         no_rerank=args.no_rerank,
         exact=getattr(args, "exact", False),
+        refusal_mode=getattr(args, "refusal", None),
     )
     filters = SearchFilters(module=args.module, file_prefix=args.file_prefix)
-    hits = searcher.search(args.query, top_k=max(args.top_k, 1), filters=filters)
+    hits, _plan = searcher.search_with_plan(
+        args.query,
+        top_k=max(args.top_k, 1),
+        filters=filters,
+        expand=getattr(args, "expand", False),
+    )
     if not hits:
         print("没有匹配的资料")
         return int(ExitCode.OK)
     for rank, hit in enumerate(hits, start=1):
         chunk = hit.chunk
-        print(f"{rank}. [{chunk.trust_tier}] {hit.reference}  score={hit.score:.4f}  {chunk.title}")
+        mark = "  symbol" if hit.direct_symbol else ""
+        print(
+            f"{rank}. [{chunk.trust_tier}] {hit.reference}  "
+            f"score={hit.score:.4f}  {chunk.title}{mark}"
+        )
     return int(ExitCode.OK)
 
 
@@ -2037,9 +2076,16 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     from codingwiki.backends import MockBackend
     from codingwiki.retrieval import AnswerPipeline
 
-    searcher = _load_searcher(args.repo, app_config=args.app_config, no_rerank=args.no_rerank)
+    searcher = _load_searcher(
+        args.repo,
+        app_config=args.app_config,
+        no_rerank=args.no_rerank,
+        refusal_mode=getattr(args, "refusal", None),
+    )
     pipeline = AnswerPipeline(backend=MockBackend(), searcher=searcher)
-    outcome = pipeline.ask(args.repo, args.question, top_k=max(args.top_k, 1))
+    outcome = pipeline.ask(
+        args.repo, args.question, top_k=max(args.top_k, 1), expand=getattr(args, "expand", False)
+    )
     print(outcome.answer)
     if not outcome.refused:
         print(
@@ -2062,7 +2108,12 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         )
 
     facts = load_facts_or_raise(args.repo)
-    searcher = _load_searcher(args.repo, app_config=args.app_config, no_rerank=args.no_rerank)
+    searcher = _load_searcher(
+        args.repo,
+        app_config=args.app_config,
+        no_rerank=args.no_rerank,
+        refusal_mode=getattr(args, "refusal", None),
+    )
     _meta, chunks, _vectors = FilesystemIndexStore(args.repo).load()
     store = FilesystemPageStore(args.repo)
     known_pages: set[str] = set()
@@ -2112,8 +2163,19 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         + _delta(
             "拒答准确率", report.refusal_accuracy, previous.refusal_accuracy if previous else None
         )
-        + f"（拒答正确 {report.refusal_correct}/{report.refusal_total}，"
-        f"可答题误拒 {report.false_refusal}/{report.answerable_total}）"
+        + f"（mode={report.refusal_mode}，拒答正确 {report.refusal_correct}/"
+        f"{report.refusal_total}，可答题误拒 {report.false_refusal}/{report.answerable_total}）"
+    )
+    print(
+        "  "
+        f"legacy 对照：准确率 {_fmt_rate(report.refusal_accuracy_legacy)}，"
+        f"拒答正确 {report.refusal_correct_legacy}/{report.refusal_total}，"
+        f"误拒 {report.false_refusal_legacy}/{report.answerable_total}"
+    )
+    print(
+        "  "
+        f"标识符题 Top1 符号块：{_fmt_rate(report.symbol_top1_rate)}"
+        f"（{report.identifier_top1}/{report.identifier_total}）"
     )
     print(
         "  "

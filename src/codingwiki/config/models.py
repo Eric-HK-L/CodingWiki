@@ -165,6 +165,13 @@ class RerankerSettings(_StrictModel):
     top_n: int = Field(default=8, ge=1, le=100)
 
 
+class RefusalSettings(_StrictModel):
+    """拒答策略（S42，架构 §21.4）。legacy 保留供回归对比；阈值 S43 标定。"""
+
+    mode: Literal["legacy", "v2"] = "v2"
+    rerank_min_score: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
 class RetrievalSettings(_StrictModel):
     """检索参数：关键词与向量两路融合，可选重排。"""
 
@@ -175,6 +182,7 @@ class RetrievalSettings(_StrictModel):
     # S9-b 按 cuphy-v2（56 问）实测标定：分隔区间 (0.5907, 0.5999)，取中点 0.595。
     min_vector_score: float = Field(default=0.595, ge=0.0, le=1.0)
     rerank_pool: int = Field(default=20, ge=1, le=200)
+    refusal: RefusalSettings = Field(default_factory=RefusalSettings)
 
     @model_validator(mode="after")
     def _weights_not_both_zero(self) -> RetrievalSettings:
@@ -202,6 +210,7 @@ __all__ = [
     "GaussSettings",
     "ModelBackendName",
     "ModelSettings",
+    "RefusalSettings",
     "RerankerSettings",
     "RetrievalSettings",
 ]
