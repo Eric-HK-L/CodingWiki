@@ -51,3 +51,6 @@ retrieval:
   vector_weight: 0.5
   min_vector_score: 0.595  # 真实语义模型的拒答门槛（S9-b 按 cuphy-v2 实测标定）；哈希后端用规模自适应公式
   rerank_pool: 20
+  refusal:
+    mode: v2               # legacy 保留供回归对比（S42）
+    rerank_min_score: 0.5  # 重排 sigmoid 中点；S43 标定后写仓库配置

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import Field
 
@@ -109,10 +110,32 @@ class SearchHit(_WikiModel):
     vector_score: float = 0.0  # 原始余弦相似度（未入榜为 0）
     rrf_score: float = 0.0  # RRF 融合分（重排前的排序依据）
     rerank_score: float = 0.0  # cross-encoder 相关分（未重排为 0）
+    direct_symbol: bool = False  # L1 符号直达候选（S42）
 
     @property
     def reference(self) -> str:
         return self.chunk.reference
+
+
+class QueryPlan(_WikiModel):
+    """一次查询的理解结果（S42）。
+
+    rewritten 只含附加查询（不含 original）；direct_symbols 为命中标识符的
+    归一化词元（小写），检索层据此把符号/事实名映射到候选块。
+    """
+
+    original: str = ""
+    rewritten: list[str] = Field(default_factory=list)
+    direct_symbols: list[str] = Field(default_factory=list)
+    # 单英文词 + 定位线索命中的文件名；只作拒答“有直达证据”信号，不参与排序
+    file_names: list[str] = Field(default_factory=list)
+    expanded: bool = False
+
+
+class RefusalPolicy(_WikiModel):
+    """拒答策略（S42）：legacy 保留现状规则，v2 走三信号 AND。"""
+
+    mode: Literal["legacy", "v2"] = "v2"
 
 
 class SourcePassage(_WikiModel):
@@ -152,6 +175,8 @@ __all__ = [
     "AskOutcome",
     "Chunk",
     "IndexMeta",
+    "QueryPlan",
+    "RefusalPolicy",
     "SearchFilters",
     "SearchHit",
     "SourcePassage",

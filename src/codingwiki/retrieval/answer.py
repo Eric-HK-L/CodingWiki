@@ -46,13 +46,15 @@ class AnswerPipeline:
         self._base = Path(base_dir or os.environ.get("CODINGWIKI_HOME", ".codingwiki")).resolve()
         self._max_rounds = max(1, max_rounds)
 
-    def ask(self, repo_id: str, question: str, top_k: int = 8) -> AskOutcome:
-        hits = self._searcher.search(question, top_k=top_k)
+    def ask(
+        self, repo_id: str, question: str, top_k: int = 8, *, expand: bool = False
+    ) -> AskOutcome:
+        hits, plan = self._searcher.search_with_plan(question, top_k=top_k, expand=expand)
         passages = _to_passages(hits)
 
-        # 拒答判定走 searcher.is_refusal()（架构 §15.5 v0.8：哈希双条件 / 语义单条件）
+        # 拒答判定走 searcher.is_refusal()（§21.4：legacy 单/双条件 / v2 三信号 AND）
         top = hits[0] if hits else None
-        if self._searcher.is_refusal(top):
+        if self._searcher.is_refusal(top, plan, hits):
             refusal = "根据现有资料无法确认。建议换用更具体的函数名/配置名，或先构建更完整的 Wiki。"
             return AskOutcome(
                 question=question,

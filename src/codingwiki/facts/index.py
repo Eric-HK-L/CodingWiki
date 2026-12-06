@@ -20,12 +20,18 @@ class FactIndex:
         self._facts = facts
         self._symbols_by_id: dict[str, SymbolFact] = {}
         self._symbols_by_module: dict[str, list[SymbolFact]] = {}
+        # 符号名反查（S42 查询理解 L1）：命名字/限定名/限定名末段，大小写不敏感
+        self._symbols_by_name: dict[str, list[SymbolFact]] = {}
         # 反向调用图：被调目标 symbol_id -> 调用点列表
         self._callers: dict[str, list[CallFact]] = {}
         for file in facts.files:
             for symbol in file.symbols:
                 self._symbols_by_id[symbol.symbol_id] = symbol
                 self._symbols_by_module.setdefault(file.module, []).append(symbol)
+                for name in _symbol_keys(symbol):
+                    bucket = self._symbols_by_name.setdefault(name, [])
+                    if all(existing.symbol_id != symbol.symbol_id for existing in bucket):
+                        bucket.append(symbol)
             for call in file.calls:
                 for target in call.targets:
                     self._callers.setdefault(target, []).append(call)
@@ -49,6 +55,26 @@ class FactIndex:
     def symbols_in_module(self, module: str) -> list[SymbolFact]:
         """一个模块（FileFacts.module）下的全部符号，按 symbol_id 排序保证稳定。"""
         return sorted(self._symbols_by_module.get(module, []), key=lambda s: s.symbol_id)
+
+    def find_symbols(self, name: str, limit: int = 8) -> list[SymbolFact]:
+        """按名称反查符号（S42 查询理解 L1）。
+
+        大小写不敏感，匹配`name`/限定名/限定名末段；精确命名优先，其后按
+        (path, line) 稳定排序。名称空白或 limit 非正时返回空列表。
+        """
+        key = name.strip().lower()
+        if not key or limit <= 0:
+            return []
+        found = self._symbols_by_name.get(key, [])
+        return sorted(
+            found,
+            key=lambda s: (
+                0 if s.name.lower() == key else 1 if _last_segment(s.qualified_name) == key else 2,
+                s.path,
+                s.line,
+                s.symbol_id,
+            ),
+        )[:limit]
 
     def callers_of(self, symbol_id: str) -> list[CallFact]:
         """反向调用图：谁调用了这个符号（13.6 影响分析的「调用方」）。
@@ -93,3 +119,15 @@ class FactIndex:
 
 
 __all__ = ["FactIndex"]
+
+
+def _last_segment(qualified_name: str) -> str:
+    """限定名的末段：`a::b::C` → `c`，`a.b.C` → `c`（小写）。"""
+    return qualified_name.replace(".", "::").rsplit("::", 1)[-1].lower()
+
+
+def _symbol_keys(symbol: SymbolFact) -> set[str]:
+    """符号可被查询命中的名字集合（小写去重）。"""
+    keys = {symbol.name.lower(), symbol.qualified_name.lower()}
+    keys.add(_last_segment(symbol.qualified_name))
+    return {key for key in keys if key}

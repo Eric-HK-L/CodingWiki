@@ -86,18 +86,29 @@ class EvalHarness:
         refusal_correct = 0
         refusal_total = 0
         false_refusal = 0
+        # S42：legacy 对照与标识符题符号直达统计
+        refusal_correct_legacy = 0
+        false_refusal_legacy = 0
+        identifier_total = 0
+        identifier_top1 = 0
         citation_total = 0
         citation_valid = 0
 
         for q in golden.questions:
-            # 每题只检索一次：排序指标与 Top1 特征（拒答阈值标定/delta 对比用）共用。
-            hits = self._searcher.search(q.question, top_k=top_k)
+            # 每题只检索一次：排序指标、拒答信号与 Top1 特征共用。
+            hits, plan = self._searcher.search_with_plan(q.question, top_k=top_k)
+            top = hits[0] if hits else None
             top_score, top_bm25 = _top_features(hits)
+            legacy_refused = self._searcher.is_refusal(top, plan, hits, mode="legacy")
+            # 标识符题口径：L1 实际解析出直达候选（含可解析的符号/配置键/构建目标）
+            is_identifier_question = bool(plan.direct_symbols)
             if q.expect_refused:
                 refusal_total += 1
                 outcome = self._pipeline.ask(golden.repo_id, q.question, top_k=top_k)
                 if outcome.refused:
                     refusal_correct += 1
+                if legacy_refused:
+                    refusal_correct_legacy += 1
                 per_question.append(
                     QuestionResult(
                         question_id=q.id,
@@ -111,6 +122,10 @@ class EvalHarness:
                 continue
 
             answerable += 1
+            if is_identifier_question:
+                identifier_total += 1
+                if top is not None and top.direct_symbol:
+                    identifier_top1 += 1
             hit_ranks = [
                 rank
                 for rank, hit in enumerate(hits, start=1)
@@ -126,6 +141,8 @@ class EvalHarness:
             outcome = self._pipeline.ask(golden.repo_id, q.question, top_k=top_k)
             if outcome.refused:
                 false_refusal += 1
+            if legacy_refused:
+                false_refusal_legacy += 1
             total, valid = self._citation_stats(outcome)
             citation_total += total
             citation_valid += valid
@@ -164,6 +181,18 @@ class EvalHarness:
                 else None
             ),
             citation_valid_rate=(citation_valid / citation_total) if citation_total else None,
+            refusal_mode=self._searcher.refusal_mode,
+            refusal_correct_legacy=refusal_correct_legacy,
+            false_refusal_legacy=false_refusal_legacy,
+            refusal_accuracy_legacy=(
+                (refusal_correct_legacy + (answerable - false_refusal_legacy))
+                / len(golden.questions)
+                if golden.questions
+                else None
+            ),
+            identifier_total=identifier_total,
+            identifier_top1=identifier_top1,
+            symbol_top1_rate=(identifier_top1 / identifier_total) if identifier_total else None,
             per_question=per_question,
         )
 
